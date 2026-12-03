@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # package.sh VERSION OUTDIR — crea il pacchetto di release:
-#   OUTDIR/mirror-all-VERSION.tar.gz   mirror-all, README.md
+#   OUTDIR/mirror-all-VERSION.tar.gz   mirror-all, README.md, LICENSE
 #                                      (con VERSION inserita nello script)
 #   OUTDIR/SHA256SUMS.txt              checksum dell'archivio
 # Usato dal workflow di release e dai test di `mirror-all update`.
@@ -26,7 +26,7 @@ grep -q '^readonly VERSION="dev"' "$root/$script" \
     || { echo "$script: riga 'readonly VERSION=\"dev\"' non trovata" >&2; exit 1; }
 sed "s/^readonly VERSION=\"dev\"/readonly VERSION=\"$version\"/" "$root/$script" > "$stage/$name/$script"
 chmod 755 "$stage/$name/$script"
-cp "$root/README.md" "$stage/$name/"
+cp "$root/README.md" "$root/LICENSE" "$stage/$name/"
 
 tar -C "$stage" -czf "$outdir/$name.tar.gz" "$name"
 (

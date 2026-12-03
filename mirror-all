@@ -61,15 +61,14 @@ fi
 readonly TERM_COLS
 
 # --- CONFIGURAZIONE (sovrascrivibile da CLI) ---
-COMMAND="all"            # sync | mirror | unmirror | report | update | exclude | repos | all (sync + mirror)
+COMMAND="all"            # sync | mirror | all | unmirror | status | compare | push | remotes | config | exclude | repos | update
 UPDATE_REPO="${MIRROR_ALL_REPO:-shellninja81/mirror-all}"   # repo delle release (update)
 UPDATE_TAG=""            # update --tag vX.Y.Z (default: ultima release)
-REMOTE_NAME="remote-personal"
-PERS="personal"          # nome breve della destinazione nei messaggi (da --remote)
+TARGET_REMOTE="target"   # remote di destinazione (-r/--remote)
 ORIGIN_NAME="origin"     # remote sorgente: risolto per repository da source_remote
 ORIGIN_OPT=""            # --origin NOME: remote sorgente preferito
 ORIGIN_OWNER=""          # --origin-owner OWNER: proprietario dei repo di origin (es. acme-org)
-LIST_O_OWNER="" LIST_O_USER="" LIST_P_OWNER="" LIST_P_USER=""   # repos owner (lista)
+LIST_O_OWNER="" LIST_O_USER="" LIST_T_OWNER="" LIST_T_USER=""   # repos config (lista)
 OWNER=""                 # default: utente gh autenticato
 MAIN_REPO_NAME=""        # default: basename dell'URL di origin
 VISIBILITY="private"
@@ -89,8 +88,11 @@ ASSUME_YES=false        # unmirror -y/--yes: nessuna conferma interattiva
 LOCAL_ONLY=false        # unmirror --local-only: rimuove solo i remote locali
 EXCL_GLOBAL=false       # exclude --global: config globale invece di quella del repo
 declare -a SUB_ARGS=() # exclude/repos: azione e argomenti
-ALL_REPOS=false         # repos sync|mirror|all|report: comando su tutti i repo della lista
-BRING_ALL=false         # push --all: tutti i branch che il lato di partenza ha in più
+ALL_REPOS=false         # repos sync|mirror|all|status|...: comando su tutti i repo della lista
+PUSH_ALL=false          # push --all: tutti i branch che il lato di partenza ha in più
+FORCE_ORIGIN=false      # remotes fix --force-origin: ripunta un origin che punta al target
+CFG_USER=""             # config SIDE --user GH_USER
+CFG_UNSET=""            # config SIDE --unset [owner|user]: "all", "owner" o "user"
 readonly REPOS_FILE=".mirror-all-repos"   # lista dei repo, nella cartella sopra i repo
 declare -a ORIG_ARGS=() # argomenti originali (per rilanciare lo script su ogni repo)
 declare -A DIRTY_REPOS=()   # repo (path relativo) con working tree da non toccare (--force)
@@ -250,276 +252,285 @@ retry() {
 # =============================================================================
 usage() {
     cat <<EOF
-${C_CYAN}Uso:${C_NC} $SCRIPT_NAME <sync|mirror|all|unmirror|report|compare|push|update|exclude|repos|setuser|owner|remotes|fix-remotes> [opzioni]
-     (senza parametri mostra questo help)
+${C_CYAN}Usage:${C_NC} $SCRIPT_NAME <command> [options]
+       (without arguments: this help)
 
-Mirror one-way (origin = SSOT) del repository corrente e di tutti i suoi
-sottomoduli verso un account GitHub secondario. Non parte se ci sono
-modifiche locali (file, commit non pushati, operazioni git in corso).
+One-way mirror (origin is the single source of truth) of the current
+repository and all of its submodules to a second GitHub account or
+organization. sync and mirror refuse to start when there are local changes
+(modified files, unpushed commits, git operations in progress).
 
-${C_CYAN}Comandi:${C_NC}
-  sync                      Step 1, credenziali di ORIGINE: allinea il locale a
-                            origin (fetch + prune, pull fast-forward, tutti i
-                            branch locali, sottomoduli). Non usa gh.
-                            I sottomoduli dichiarati solo su altri branch
-                            vengono scaricati in una copia locale senza
-                            checkout (.git/mirror-all/submodules/) e copiati
-                            anche loro da mirror.
-  mirror                    Step 2, credenziali di DESTINAZIONE: copia i ref
-                            locali di origin sulla destinazione. Non contatta origin.
-  all                       sync e poi mirror, con le stesse credenziali
-                            (anche: solo opzioni, senza comando).
-  unmirror                  Reset, credenziali di DESTINAZIONE: elimina su GitHub
-                            i repo di destinazione (root + sottomoduli) e rimuove
-                            il remote di destinazione. Non tocca origin né i file.
-  report                    Stato dei branch, senza modificare nulla: locale ↔
-                            origin (ultimo fetch) e origin ↔ destinazione.
-                            Con --verbose elenca tutti i branch e i ref.
-  update                    Aggiorna questo script all'ultima release di
-                            $UPDATE_REPO (oppure a --tag), con verifica SHA256.
-                            Richiede gh con accesso al repo.
-  exclude                   Esclusioni permanenti dei sottomoduli (git config
-                            mirror-all.exclude): add, remove, list, clear.
-                            '$SCRIPT_NAME exclude --help' per i dettagli.
-  compare [DA A]            Confronto branch per branch (root e sottomoduli):
-                              compare personal origin  lavoro su personal che
-                                                       manca su origin
-                              compare origin personal  il contrario
-                              compare                  entrambe le direzioni
-                            più i divergenti (serve un merge a mano). Ogni riga
-                            dice il comando da dare. Non modifica né origin né
-                            personal.
-  push DA A BRANCH... | --all
-                            Porta i branch da un lato all'altro:
-                              push personal origin fix/x   da personal a origin
-                              push origin personal fix/x   da origin a personal
-                            Push normale (mai forzato): crea il branch o lo
-                            aggiorna in avanti; si ferma se divergenti. Prima
-                            i sottomoduli, poi la root. --all: tutti i branch
-                            che DA ha in più di A.
-  owner [origin|personal OWNER [UTENTE_GH]]
-                            Proprietari dei repo dei due lati (es. acme-org
-                            e acme-backup), con l'account gh di ciascuno, per
-                            tutti i repository (git config --global; una lista
-                            ha i suoi con 'repos owner'). Da lì la sorgente è il
-                            remote che punta al proprietario di origin.
-  remotes                   Quale remote punta a origin e quale a personal, nella
-                            root e nei sottomoduli; segnala le incoerenze (es.
-                            clone fatto da personal: origin = personal)
-  fix-remotes               Sistema i remote: origin → proprietario di origin,
-                            $REMOTE_NAME → proprietario di personal (rinomina,
-                            aggiunge, ripunta gli upstream). Solo .git/config.
-  setuser                   Account gh da usare per origin e per la
-                            destinazione: lo script li attiva da solo
-                            (gh auth switch) e alla fine ripristina quello di
-                            prima. '$SCRIPT_NAME setuser --help' per i dettagli.
-  repos                     Lista dei repository da pilotare insieme, salvata
-                            nella cartella sopra i repo ($REPOS_FILE):
-                            add, remove, list, clear; 'repos sync|mirror|all|
-                            report' esegue il comando su tutta la lista.
-                            '$SCRIPT_NAME repos --help' per i dettagli.
+${C_CYAN}Commands:${C_NC}
+  sync                      Step 1, ORIGIN credentials: align the local clone
+                            with origin (fetch + prune, fast-forward of every
+                            local branch, submodules). Does not use gh.
+                            Submodules declared only on other branches are
+                            fetched into bare local copies
+                            (.git/mirror-all/submodules/) and mirrored too.
+  mirror                    Step 2, TARGET credentials: push the local origin
+                            refs to the target. Never contacts origin.
+  all                       sync, then mirror (also: options only, no command).
+  unmirror                  Delete the target repositories on GitHub (root +
+                            submodules) and remove the local '$TARGET_REMOTE'
+                            remote. Never touches origin or your files.
+  status                    Read-only branch status: local ↔ origin (last
+                            fetch) and origin ↔ target. --verbose lists every
+                            branch and ref.
+  compare [FROM TO]         Branch-by-branch comparison of origin and target
+                            (root and submodules):
+                              compare target origin   work on target missing on origin
+                              compare origin target   the opposite
+                              compare                 both directions
+                            plus diverged branches (they need a manual merge).
+                            Every line suggests the command to run.
+  push FROM TO BRANCH... | --all
+                            Copy branches from one side to the other:
+                              push target origin fix/x   target → origin
+                              push origin target fix/x   origin → target
+                            Plain push (never forced): creates or
+                            fast-forwards the branch, stops if diverged.
+                            Submodules first, then the root. --all: every
+                            branch FROM has ahead of TO.
+  remotes [check|fix]       Which remote points to the origin owner and which
+                            to the target owner, in the root and in every
+                            submodule. 'fix' repairs them: origin → origin
+                            owner, $TARGET_REMOTE → target owner (rename, add,
+                            repoint upstreams). '$SCRIPT_NAME remotes --help'.
+  config [origin|target] [OWNER [GH_USER]] [--user GH_USER] [--unset [owner|user]]
+                            Owner and gh account of each side, for every
+                            repository (git config --global). With an origin
+                            owner, the source is the remote that points to it.
+                            With gh accounts, the script switches account for
+                            each step. '$SCRIPT_NAME config --help'.
+  exclude <list|add|remove|clear> [GLOB...]
+                            Permanent submodule excludes (git config
+                            mirror-all.exclude). '$SCRIPT_NAME exclude --help'.
+  repos <action>            Repository list in the folder above the
+                            repositories ($REPOS_FILE): add, remove, list,
+                            clear, config; 'repos sync|mirror|all|status|
+                            compare|push|remotes' runs the command on every
+                            listed repository. '$SCRIPT_NAME repos --help'.
+  update [--tag vX.Y.Z]     Update this script to the latest release of
+                            $UPDATE_REPO (or --tag), with SHA256 check.
+                            Requires gh.
 
-${C_CYAN}Opzioni comuni:${C_NC}
-  -n, --dry-run             Mostra i comandi esatti senza eseguirli
-  -v, --verbose             Output dettagliato (comandi e output di git)
-  -C, --repo DIR            Repository root (default: directory corrente); con
-                            'repos', la cartella con $REPOS_FILE
-      --origin-owner OWNER  Proprietario dei repo di origin: sorgente = remote che
-                            punta a OWNER (default: comando owner o repos owner)
-      --origin NAME         Remote sorgente, dove esiste. Default: 'origin'; se
-                            manca, l'unico remote diverso da quello di
-                            destinazione (mai uno che punta all'owner di
-                            destinazione)
-      --prune-local         sync: elimina i branch locali il cui branch su origin
-                            non esiste più (tranne il corrente); se hanno commit
-                            solo locali ne salva prima un bundle in .git/
-      --exclude GLOB        Esclude i sottomoduli il cui path (relativo alla root)
-                            corrisponde a GLOB, e i loro sottomoduli (ripetibile).
-                            Per renderlo permanente nel repo:
-                            git config --add mirror-all.exclude GLOB
-                            I sottomoduli esterni (URL assoluto, es. dipendenze
-                            di terze parti) sono già esclusi in automatico
-      --no-submodules       Solo la root
-      --force               Parte anche con modifiche locali (diventano avvisi).
-                            sync scarica comunque tutto da origin, ma non tocca
-                            i branch con commit solo locali e, nei repo con
-                            modifiche nella working tree, non fa il pull del
-                            branch corrente né il submodule update
-      --version             Mostra la versione
-  -h, --help                Mostra questo messaggio
+${C_CYAN}Common options:${C_NC}
+  -n, --dry-run             Print the exact commands without running them
+  -v, --verbose             Verbose output (commands and git output)
+  -C, --repo DIR            Repository root (default: current directory); with
+                            'repos', the folder that holds $REPOS_FILE
+      --origin-owner OWNER  Owner of the origin repositories: the source is
+                            the remote that points to OWNER (default: config
+                            origin or repos config origin)
+      --origin NAME         Source remote, where it exists. Default: 'origin';
+                            if missing, the only remote other than the target
+                            one (never a remote of the target owner)
+      --prune-local         sync: delete local branches whose origin branch
+                            is gone (except the current one); branches with
+                            local-only commits are saved to a bundle in .git/
+      --exclude GLOB        Skip submodules whose path (relative to the root)
+                            matches GLOB, and their submodules (repeatable).
+                            Make it permanent with '$SCRIPT_NAME exclude add'.
+                            External submodules (absolute URL, e.g.
+                            third-party code) are always skipped
+      --no-submodules       Root repository only
+      --force               Start even with local changes (they become
+                            warnings). sync still fetches everything, but
+                            never moves branches with local-only commits and,
+                            in dirty repositories, skips the pull of the
+                            current branch and the submodule update
+      --version             Print the version
+  -h, --help                Show this help
 
-${C_CYAN}Opzioni di mirror:${C_NC}
-      --prune               Copia 1:1: cancella sulla destinazione branch e tag
-                            che non esistono più su origin (default: crea e
-                            aggiorna soltanto, non cancella nulla)
-      --name NAME           Nome del repo di destinazione per la root
-                            (default: nome del repo di origin)
-  -o, --owner OWNER         Account/organizzazione di destinazione
-                            (default: utente gh autenticato)
-  -r, --remote NAME         Nome del remote di destinazione (default: $REMOTE_NAME)
-      --visibility V        private | internal | public per i repo creati
+${C_CYAN}Mirror options:${C_NC}
+      --prune               Exact 1:1 copy: delete branches and tags on the
+                            target that no longer exist on origin (default:
+                            create and update only, never delete)
+      --name NAME           Target repository name for the root (default:
+                            the origin repository name)
+  -o, --owner OWNER         Target account or organization (default: config
+                            target, then the authenticated gh user)
+  -r, --remote NAME         Name of the target remote (default: target)
+      --visibility V        private | internal | public for new repositories
                             (default: $VISIBILITY)
-      --keep-actions        Non disabilita GitHub Actions sui repo di destinazione
-                            (default: Actions disabilitate prima del push, così
-                            i workflow non partono sul mirror)
-      --sub-prefix PREFIX   Prefisso per i nomi dei repo dei sottomoduli
-      --map PATH=NAME       Nome esplicito per il sottomodulo in PATH (ripetibile)
-      --url-template TPL    Template URL destinazione con {owner} e {name}
-                            (default: da 'gh config get git_protocol')
-      --include-external    Copia anche i sottomoduli esterni (URL assoluto in
-                            .gitmodules); nel mirror puntano comunque all'URL
-                            originale. Default: saltati, come per --exclude
+      --keep-actions        Do not disable GitHub Actions on the target
+                            (default: disabled before the first push, so
+                            workflows never run on the mirror)
+      --sub-prefix PREFIX   Prefix for submodule repository names
+      --map PATH=NAME       Explicit name for the submodule at PATH (repeatable)
+      --url-template TPL    Target URL template with {owner} and {name}
+                            (default: from 'gh config get git_protocol')
+      --include-external    Also mirror external submodules (absolute URL in
+                            .gitmodules); in the mirror they still point to
+                            their original URL. Default: skipped
 
-${C_CYAN}Opzioni di unmirror:${C_NC}
-  -y, --yes                 Nessuna conferma interattiva (anche --force)
-      --local-only          Rimuove solo i remote locali, non elimina nulla su GitHub
-  -o, --owner OWNER         Owner atteso dei repo da eliminare; repo di altri
-                            owner vengono rifiutati (default: utente gh)
-  -r, --remote NAME         Remote di destinazione (default: $REMOTE_NAME)
+${C_CYAN}Unmirror options:${C_NC}
+  -y, --yes                 No interactive confirmation (also: --force)
+      --local-only          Only remove the local remotes, delete nothing on GitHub
+  -o, --owner OWNER         Expected owner of the repositories to delete;
+                            other owners are refused (default: gh user)
+  -r, --remote NAME         Target remote (default: target)
 
-${C_CYAN}Opzioni di update:${C_NC}
-      --tag vX.Y.Z          Release da installare (default: l'ultima)
+${C_CYAN}Examples:${C_NC}
+  # 1. Align the local clone with origin (ORIGIN account)
+  $SCRIPT_NAME sync --dry-run --verbose             # preview
+  $SCRIPT_NAME sync
+  $SCRIPT_NAME sync --prune-local                   # + delete local branches gone from origin
 
-${C_CYAN}Esempi:${C_NC}
-  # 1. Allinea il locale a origin (account di ORIGINE)
-  ./$SCRIPT_NAME sync --dry-run --verbose           # anteprima
-  ./$SCRIPT_NAME sync
-  ./$SCRIPT_NAME sync --prune-local                 # + elimina i branch locali spariti da origin
+  # 2. Copy to the target (TARGET account)
+  $SCRIPT_NAME mirror --prune --dry-run             # preview: what is created, updated, deleted
+  $SCRIPT_NAME mirror                               # create and update, never delete
+  $SCRIPT_NAME mirror --prune                       # exact 1:1 copy
 
-  # 2. Copia sulla destinazione (account di DESTINAZIONE)
-  ./$SCRIPT_NAME mirror --prune --dry-run           # anteprima: cosa crea, aggiorna, cancella
-  ./$SCRIPT_NAME mirror                             # crea e aggiorna, non cancella
-  ./$SCRIPT_NAME mirror --prune                     # copia 1:1
+  # Both at once
+  $SCRIPT_NAME all --prune
 
-  # Tutto in una volta (stesse credenziali per origin e destinazione)
-  ./$SCRIPT_NAME all --prune
+  # Status, reset, update
+  $SCRIPT_NAME status                               # local ↔ origin ↔ target
+  $SCRIPT_NAME unmirror --dry-run                   # deletion plan
+  $SCRIPT_NAME update                               # latest release
 
-  # Stato, reset, aggiornamento
-  ./$SCRIPT_NAME report                             # locale ↔ origin ↔ destinazione
-  ./$SCRIPT_NAME unmirror --dry-run                 # piano di eliminazione
-  ./$SCRIPT_NAME unmirror                           # elimina i repo di destinazione (conferma)
-  ./$SCRIPT_NAME update                             # ultima release
-  ./$SCRIPT_NAME --version
+  # Always skip submodules under a third_party/ folder
+  $SCRIPT_NAME exclude add '*third_party/*'
 
-  # Escludere sempre i sottomoduli sotto una third_party/
-  ./$SCRIPT_NAME exclude add '*third_party/*'
+  # Owners and gh accounts of the two sides (no more manual gh auth switch)
+  $SCRIPT_NAME config origin acme-org work-user
+  $SCRIPT_NAME config target acme-backup backup-user
+  $SCRIPT_NAME all                                  # sync + mirror, right account for each step
 
-  # Più repository insieme, dalla cartella che li contiene (es. /workspace)
-  ./$SCRIPT_NAME repos add my-app lib-core
-  ./$SCRIPT_NAME repos sync                         # tutti, account di ORIGINE
-  ./$SCRIPT_NAME repos mirror                       # tutti, account di DESTINAZIONE
-
-  # Account gh per origin e destinazione (poi niente più gh auth switch a mano)
-  ./$SCRIPT_NAME setuser origin work-user
-  ./$SCRIPT_NAME setuser remote-personal backup-user
-  ./$SCRIPT_NAME all                                # sync + mirror, account giusti
+  # Several repositories at once, from the folder that holds them
+  $SCRIPT_NAME repos add my-app lib-core
+  $SCRIPT_NAME repos sync                           # all of them, ORIGIN account
+  $SCRIPT_NAME repos mirror                         # all of them, TARGET account
 EOF
 }
 
 repos_usage() {
     cat <<EOF
-${C_CYAN}Uso:${C_NC} $SCRIPT_NAME repos <list|add|remove|clear> [DIR...] [opzioni]
+${C_CYAN}Usage:${C_NC} $SCRIPT_NAME repos <action> [ARGS...] [options]
 
-Lista dei repository da pilotare insieme. Sta nel file $REPOS_FILE della
-cartella sopra i repo (la directory corrente, oppure -C DIR), un elemento per
-riga: path relativo a quella cartella o path assoluto.
+Repositories driven together. The list lives in $REPOS_FILE in the folder
+above the repositories (the current directory, or -C DIR), one entry per
+line: a path relative to that folder or an absolute path.
 
-'repos sync|mirror|all|report|compare|push' esegue il comando su ogni repository della
-lista, uno dopo l'altro, con le stesse opzioni; un errore non ferma gli altri
-e alla fine c'è un riepilogo. La cartella della lista non deve essere un
-repository git. 'sync', 'mirror', ... senza 'repos' lavorano invece solo
-dentro un repository, uno alla volta, e ignorano la lista.
-unmirror non gira mai sulla lista.
+'repos sync|mirror|all|status|compare|push|remotes' runs the command on every
+listed repository, one after the other, with the same options; a failure does
+not stop the others and a summary follows. The list folder must not be a git
+repository. 'sync', 'mirror', ... without 'repos' work inside one repository
+only and ignore the list. unmirror never runs on the list.
 
-${C_CYAN}Azioni:${C_NC}
-  list                      Elenco dei repository, con verifica che esistano
-                            (default senza azione)
-  add DIR|PATTERN...        Aggiunge repository: path relativi alla cartella o
-                            assoluti (root di un working tree git), oppure un
-                            pattern glob tra apici (es. 'lib-*'), espanso subito:
-                            nella lista vanno i singoli repo; quelli già
-                            presenti sono saltati
-  remove DIR...             Toglie uno o più repository dalla lista
-  clear                     Svuota la lista (elimina $REPOS_FILE)
-  owner [origin|personal OWNER [UTENTE_GH]]
-                            Proprietari dei due lati per tutta la lista, con
-                            l'account gh da usare (prevale su setuser). Senza
-                            argomenti li mostra. Da lì la sorgente di ogni repo
-                            è il remote che punta al proprietario di origin,
-                            qualunque nome abbia.
-  remotes                   Per ogni repo e sottomodulo: quale remote punta a
-                            origin e quale a personal; segnala le incoerenze
-                            (es. clone fatto da personal: origin = personal)
-  fix-remotes               Sistema i remote: origin → proprietario di origin,
-                            $REMOTE_NAME → proprietario di personal (rinomina,
-                            aggiunge, ripunta gli upstream; -n per l'anteprima)
-  sync|mirror|all|report|compare|push
-                            Esegue il comando su tutti i repository della lista
-                            (con le sue opzioni: --dry-run, --prune, ...)
+${C_CYAN}Actions:${C_NC}
+  list                      List the repositories and check they exist
+                            (default without an action)
+  add DIR|PATTERN...        Add repositories: paths relative to the folder or
+                            absolute (root of a git working tree), or a quoted
+                            glob pattern (e.g. 'lib-*') expanded right away;
+                            entries already listed are skipped
+  remove DIR...             Remove repositories from the list
+  clear                     Delete the list ($REPOS_FILE)
+  config [origin|target] [OWNER [GH_USER]] [--user GH_USER] [--unset [owner|user]]
+                            Owner and gh account of each side for the whole
+                            list (they win over 'config'). Without arguments,
+                            show them.
+  sync|mirror|all|status|compare|push|remotes
+                            Run the command on every listed repository (with
+                            its options: --dry-run, --prune, ...)
 
-${C_CYAN}Opzioni:${C_NC}
-  -C, --repo DIR            Cartella della lista (default: directory corrente)
-  -n, --dry-run             Mostra le modifiche senza eseguirle
-  -h, --help                Mostra questo messaggio
-  Con sync|mirror|all|report valgono anche le opzioni di quel comando.
+${C_CYAN}Options:${C_NC}
+  -C, --repo DIR            List folder (default: current directory)
+  -n, --dry-run             Show the changes without applying them
+  -h, --help                Show this help
+  The options of the command being run apply too.
 
-${C_CYAN}Esempi:${C_NC}
-  cd /workspace
-  ./$SCRIPT_NAME repos add my-app lib-core
-  ./$SCRIPT_NAME repos owner origin acme-org work-user       # proprietario + account gh
-  ./$SCRIPT_NAME repos owner personal acme-backup backup-user
-  ./$SCRIPT_NAME repos remotes                      # chi punta a chi
-  ./$SCRIPT_NAME repos fix-remotes -n               # anteprima della sistemazione
-  ./$SCRIPT_NAME repos add /altro/percorso/tools-scripts # path assoluto
-  ./$SCRIPT_NAME repos add 'lib-*'                  # tutti i repo lib-* che ci sono ora
-  ./$SCRIPT_NAME repos                              # elenco (pattern espansi)
-  ./$SCRIPT_NAME repos remove lib-core
-  ./$SCRIPT_NAME repos clear
-
-  # Poi, sempre da /workspace:
-  ./$SCRIPT_NAME repos sync --dry-run               # anteprima su tutti
-  ./$SCRIPT_NAME repos sync                         # account di ORIGINE
-  ./$SCRIPT_NAME repos mirror                       # account di DESTINAZIONE
-  ./$SCRIPT_NAME repos report
-  ./$SCRIPT_NAME report
+${C_CYAN}Examples:${C_NC}
+  cd ~/src
+  $SCRIPT_NAME repos add my-app lib-core
+  $SCRIPT_NAME repos add 'lib-*'                    # every lib-* repository there now
+  $SCRIPT_NAME repos add /other/path/tools-scripts  # absolute path
+  $SCRIPT_NAME repos config origin acme-org work-user
+  $SCRIPT_NAME repos config target acme-backup backup-user
+  $SCRIPT_NAME repos remotes                        # who points where
+  $SCRIPT_NAME repos remotes fix -n                 # preview of the repair
+  $SCRIPT_NAME repos                                # list
+  $SCRIPT_NAME repos remove lib-core
+  $SCRIPT_NAME repos sync --dry-run                 # preview on all of them
+  $SCRIPT_NAME repos sync                           # ORIGIN account
+  $SCRIPT_NAME repos mirror                         # TARGET account
+  $SCRIPT_NAME repos status
 EOF
 }
 
-setuser_usage() {
+config_usage() {
     cat <<EOF
-${C_CYAN}Uso:${C_NC} $SCRIPT_NAME setuser [origin|remote-personal] [UTENTE | --unset]
-     (nomi brevi: remote = origin, personal = remote-personal)
+${C_CYAN}Usage:${C_NC} $SCRIPT_NAME config [origin|target] [OWNER [GH_USER]] [--user GH_USER] [--unset [owner|user]]
 
-Account gh da usare per ciascun lato, salvati in git config --global
-(mirror-all.user.origin e mirror-all.user.remote-personal). Gli account
-devono essere già loggati in gh (gh auth login, una volta per account).
+Owner and gh account of each side, saved in git config --global:
+  mirror-all.owner.origin   mirror-all.user.origin
+  mirror-all.owner.target   mirror-all.user.target
+A repository list can declare its own with 'repos config' (they win).
 
-Con gli account impostati lo script li attiva da solo con
-'gh auth switch --user': sync usa quello di origin, mirror e unmirror quello
-di destinazione, all e report entrambi (ciascuno per la sua parte). Alla fine,
-anche se interrotto, ripristina l'account che era attivo. Senza account
-impostati usa l'account attivo, come sempre. Per git su HTTPS serve gh come
-gestore delle credenziali ('gh auth setup-git'); con SSH contano le chiavi.
+Owner: with an origin owner, the source of every repository is the remote
+that points to it, whatever its name; the target owner is the default for
+--owner. 'remotes' needs both.
 
-${C_CYAN}Azioni:${C_NC}
-  (nessuna)                 Mostra gli account impostati e quelli loggati in gh
-  origin UTENTE             Account per origin (sync, parte origin di report)
-  remote-personal UTENTE    Account di destinazione (mirror, unmirror, report)
-  origin|remote-personal --unset
-                            Torna all'account attivo per quel lato
+Account: gh accounts must already be logged in (gh auth login, once per
+account). The script activates them with 'gh auth switch --user': sync uses
+the origin account; mirror and unmirror the target one; all, status, compare
+and push each for their own part. At exit, even when interrupted, it restores
+the account that was active. Without an account it uses the active one. For
+git over HTTPS gh must be the credential helper ('gh auth setup-git').
 
-${C_CYAN}Opzioni:${C_NC}
-  -n, --dry-run             Mostra i comandi git config senza eseguirli
-  -h, --help                Mostra questo messaggio
+${C_CYAN}Actions:${C_NC}
+  (none)                    Show owners, accounts and the gh logins
+  SIDE OWNER [GH_USER]      Set the owner (and the gh account) of SIDE
+  SIDE --user GH_USER       Set only the gh account of SIDE
+  SIDE --unset [owner|user] Remove owner and account (or only one of them)
 
-${C_CYAN}Esempi:${C_NC}
-  gh auth login                                     # una volta per ciascun account
-  ./$SCRIPT_NAME setuser origin work-user
-  ./$SCRIPT_NAME setuser remote-personal backup-user
-  ./$SCRIPT_NAME setuser                            # verifica
-  ./$SCRIPT_NAME all                                # sync + mirror senza cambiare account a mano
-  ./$SCRIPT_NAME repos all                          # su tutta la lista
-  ./$SCRIPT_NAME setuser origin --unset
+${C_CYAN}Options:${C_NC}
+  -n, --dry-run             Print the git config commands without running them
+  -h, --help                Show this help
+
+${C_CYAN}Examples:${C_NC}
+  gh auth login                                     # once per account
+  $SCRIPT_NAME config origin acme-org work-user
+  $SCRIPT_NAME config target acme-backup backup-user
+  $SCRIPT_NAME config target --user backup-user     # account only
+  $SCRIPT_NAME config                               # check
+  $SCRIPT_NAME config origin --unset user
+EOF
+}
+
+remotes_usage() {
+    cat <<EOF
+${C_CYAN}Usage:${C_NC} $SCRIPT_NAME remotes [check|fix] [--force-origin] [options]
+
+Recognizes origin and target by owner (config, repos config, or
+--origin-owner/--owner), in the root and in every submodule.
+
+${C_CYAN}Actions:${C_NC}
+  check                     Show which remote points to which owner and report
+                            mismatches, e.g. a clone made from the target
+                            (origin = target). Default.
+  fix                       Repair them: origin → origin owner, $TARGET_REMOTE →
+                            target owner (rename, add, repoint the upstreams
+                            of local branches). Only touches .git/config.
+                            A new origin is added only after checking that it
+                            is reachable.
+
+${C_CYAN}Options:${C_NC}
+      --force-origin        fix: when 'origin' points to the target owner and
+                            '$TARGET_REMOTE' already exists, repoint origin to the
+                            origin owner (after checking the repository is
+                            reachable there)
+  -n, --dry-run             Show the plan without applying it
+  -C, --repo DIR            Repository root (default: current directory)
+  -h, --help                Show this help
+
+${C_CYAN}Examples:${C_NC}
+  $SCRIPT_NAME remotes
+  $SCRIPT_NAME remotes fix -n
+  $SCRIPT_NAME remotes fix --force-origin
+  $SCRIPT_NAME repos remotes fix
 EOF
 }
 
@@ -558,13 +569,17 @@ Equivalente con git: git config --add mirror-all.exclude '*third_party/*'
 EOF
 }
 
+readonly COMMANDS=" sync mirror all unmirror status compare push remotes config exclude repos update "
+readonly LIST_COMMANDS=" sync mirror all status compare push remotes "   # repos <comando>: su tutta la lista
+readonly SUBARG_COMMANDS=" exclude repos config compare push remotes "  # comandi con argomenti posizionali
+
 parse_args() {
     # Senza parametri: help con gli esempi (nessuna operazione implicita)
     if (( $# == 0 )); then
         usage
         exit 0
     fi
-    if [[ $1 == all || $1 == sync || $1 == mirror || $1 == unmirror || $1 == report || $1 == update || $1 == exclude || $1 == repos || $1 == setuser || $1 == compare || $1 == push || $1 == remotes || $1 == fix-remotes || $1 == owner ]]; then
+    if [[ $COMMANDS == *" $1 "* ]]; then
         COMMAND=$1
         shift
     fi
@@ -574,7 +589,7 @@ parse_args() {
             -v|--verbose)      VERBOSE=true ;;
             -C|--repo)         REPO_DIR=${2:?"$1 richiede un argomento"}; shift ;;
             -o|--owner)        OWNER=${2:?"$1 richiede un argomento"}; shift ;;
-            -r|--remote)       REMOTE_NAME=${2:?"$1 richiede un argomento"}; PERS=${REMOTE_NAME#remote-}; shift ;;
+            -r|--remote)       TARGET_REMOTE=${2:?"$1 richiede un argomento"}; shift ;;
             --origin)          ORIGIN_OPT=${2:?"$1 richiede un argomento"}; shift ;;
             --origin-owner)    ORIGIN_OWNER=${2:?"$1 richiede un argomento"}; shift ;;
             --name)            MAIN_REPO_NAME=${2:?"$1 richiede un argomento"}; shift ;;
@@ -595,34 +610,37 @@ parse_args() {
             --prune-local)     PRUNE_LOCAL=true ;;
             -y|--yes)          ASSUME_YES=true ;;
             --local-only)      LOCAL_ONLY=true ;;
-            --include-external|--allow-absolute-submodules) INCLUDE_EXTERNAL=true ;;
+            --include-external) INCLUDE_EXTERNAL=true ;;
             --keep-actions)    DISABLE_ACTIONS=false ;;
-            --disable-actions) DISABLE_ACTIONS=true ;;   # default, accettata per compatibilità
+            --force-origin)    FORCE_ORIGIN=true ;;
             --version)         printf '%s %s\n' "$SCRIPT_NAME" "$VERSION"; exit 0 ;;
             -h|--help)
                 case $COMMAND in
                     exclude) exclude_usage ;;
-                    setuser) setuser_usage ;;
+                    config)  config_usage ;;
                     repos)   repos_usage ;;
+                    remotes) remotes_usage ;;
                     *)       usage ;;
                 esac
                 exit 0 ;;
             --global)          EXCL_GLOBAL=true ;;
             --tag)             UPDATE_TAG=${2:?"$1 richiede un argomento"}; shift ;;
-            --all)             BRING_ALL=true ;;
-            --unset)           if [[ $COMMAND == setuser ]]; then SUB_ARGS+=("$1"); else log_error "Opzione sconosciuta: $1"; usage >&2; exit 2; fi ;;
+            --all)             PUSH_ALL=true ;;
+            --user)            [[ $COMMAND == config || $COMMAND == repos ]] || die "--user vale solo per config e repos config."
+                               CFG_USER=${2:?"$1 richiede un argomento"}; shift ;;
+            --unset)           [[ $COMMAND == config || $COMMAND == repos ]] || die "--unset vale solo per config e repos config."
+                               CFG_UNSET=all
+                               if [[ ${2:-} == owner || ${2:-} == user ]]; then CFG_UNSET=$2; shift; fi ;;
             -*)                log_error "Opzione sconosciuta: $1"; usage >&2; exit 2 ;;
-            *) # repos sync|mirror|all|report: il comando gira su tutta la lista
+            *) # repos sync|mirror|all|status|...: il comando gira su tutta la lista
                if [[ $COMMAND == repos && ${#SUB_ARGS[@]} -eq 0 ]]; then
-                   case $1 in
-                       sync|mirror|all|report|compare|push|remotes|fix-remotes) COMMAND=$1; ALL_REPOS=true; shift; continue ;;
-                       unmirror) die "unmirror non gira sulla lista dei repository: lancialo repo per repo con -C DIR." ;;
-                   esac
+                   if [[ $LIST_COMMANDS == *" $1 "* ]]; then
+                       COMMAND=$1; ALL_REPOS=true; shift; continue
+                   fi
+                   [[ $1 != unmirror ]] || die "unmirror non gira sulla lista dei repository: lancialo repo per repo con -C DIR."
                fi
-               if [[ $COMMAND == exclude || $COMMAND == repos || $COMMAND == setuser || $COMMAND == compare || $COMMAND == push || $COMMAND == owner ]]; then SUB_ARGS+=("$1"); shift; continue; fi
-               case $1 in
-                   sync|mirror|unmirror|report|compare|push|update|exclude|repos|setuser|owner|remotes|fix-remotes) die "Il comando '$1' va indicato come primo argomento." ;;
-               esac
+               if [[ $SUBARG_COMMANDS == *" $COMMAND "* ]]; then SUB_ARGS+=("$1"); shift; continue; fi
+               [[ $COMMANDS != *" $1 "* ]] || die "Il comando '$1' va indicato come primo argomento."
                die "Argomento non riconosciuto: '$1' (per il nome del repo root usa --name)." ;;
         esac
         shift
@@ -632,9 +650,21 @@ parse_args() {
         private|internal|public) ;;
         *) die "--visibility deve essere private, internal o public (ricevuto '$VISIBILITY')" ;;
     esac
-    [[ $REMOTE_NAME != "$ORIGIN_NAME" ]] || die "Il remote di destinazione non può chiamarsi '$ORIGIN_NAME'."
-    [[ $REMOTE_NAME != "$ORIGIN_OPT" ]] || die "--origin e --remote non possono indicare lo stesso remote ('$REMOTE_NAME')."
-    # unmirror: --force resta un sinonimo di -y (come nel vecchio unmirror.sh)
+    [[ $TARGET_REMOTE != "$ORIGIN_NAME" ]] || die "Il remote di destinazione non può chiamarsi '$ORIGIN_NAME'."
+    [[ $TARGET_REMOTE != "$ORIGIN_OPT" ]] || die "--origin e --remote non possono indicare lo stesso remote ('$TARGET_REMOTE')."
+    if [[ $COMMAND == remotes ]]; then
+        case ${SUB_ARGS[0]:-check} in
+            check|fix) ;;
+            *) log_error "Azione sconosciuta: '${SUB_ARGS[0]}' (remotes check oppure remotes fix)"; remotes_usage >&2; exit 2 ;;
+        esac
+        (( ${#SUB_ARGS[@]} <= 1 )) || die "Troppi argomenti per remotes."
+        if $FORCE_ORIGIN && [[ ${SUB_ARGS[0]:-check} != fix ]]; then
+            die "--force-origin vale solo per 'remotes fix'."
+        fi
+    elif $FORCE_ORIGIN; then
+        die "--force-origin vale solo per 'remotes fix'."
+    fi
+    # unmirror: --force resta un sinonimo di -y
     if [[ $COMMAND == unmirror ]] && $FORCE; then
         ASSUME_YES=true
     fi
@@ -953,14 +983,14 @@ source_remote() {
     # sorgente è il remote che punta a quel proprietario, qualunque nome abbia.
     if [[ -n $ORIGIN_OWNER ]]; then
         local -a by_owner=()
-        local to_personal=""
+        local to_target=""
         for r in "${remotes[@]}"; do
             [[ -n $r ]] || continue
             owner=$(url_owner "$(git -C "$dir" remote get-url "$r" 2>/dev/null || true)")
             if [[ ${owner,,} == "${ORIGIN_OWNER,,}" ]]; then
                 by_owner+=("$r")
             elif [[ -n $OWNER && ${owner,,} == "${OWNER,,}" ]]; then
-                to_personal+="${to_personal:+, }$r"
+                to_target+="${to_target:+, }$r"
             fi
         done
         for r in "${by_owner[@]}"; do
@@ -973,15 +1003,15 @@ source_remote() {
             printf "più remote verso %s (%s): scegli con --origin NOME\n" "$ORIGIN_OWNER" "$(words "${by_owner[@]}")"
             return 1
         fi
-        if [[ -n $to_personal ]]; then
-            printf "nessun remote verso %s: '%s' punta a %s (personal). Sistema con '%s repos fix-remotes' (o fix-remotes nel repo)\n" \
-                "$ORIGIN_OWNER" "$to_personal" "$OWNER" "$SCRIPT_NAME"
+        if [[ -n $to_target ]]; then
+            printf "nessun remote verso %s: '%s' punta a %s (target). Sistema con '%s remotes fix' (o '%s repos remotes fix')\n" \
+                "$ORIGIN_OWNER" "$to_target" "$OWNER" "$SCRIPT_NAME" "$SCRIPT_NAME"
             return 1
         fi
         # Remote verso altri proprietari (es. dipendenze esterne): regole di sempre
     fi
     for r in "${remotes[@]}"; do
-        [[ -n $r && $r != "$REMOTE_NAME" ]] && cand+=("$r")
+        [[ -n $r && $r != "$TARGET_REMOTE" ]] && cand+=("$r")
     done
     for r in "${cand[@]}"; do
         if [[ -n $ORIGIN_OPT && $r == "$ORIGIN_OPT" ]]; then name=$r; break; fi
@@ -1041,19 +1071,14 @@ use_source() {
 GH_ORIG_USER=""     # account attivo prima del primo switch (da ripristinare)
 GH_CUR_USER=""      # account attivato dallo script
 
-# role_key RUOLO — chiave git config per il lato: origin | remote-personal
-role_key() {
-    case $1 in
-        origin) printf 'mirror-all.user.origin\n' ;;
-        *)      printf 'mirror-all.user.remote-personal\n' ;;
-    esac
-}
+# role_key LATO — chiave git config dell'account gh del lato: origin | target
+role_key() { printf 'mirror-all.user.%s\n' "$1"; }
 
-# role_user RUOLO — account impostato per il lato (vuoto = account attivo)
+# role_user LATO — account impostato per il lato (vuoto = account attivo)
 role_user() {
-    # repos owner ... UTENTE (passato dalla lista ai repository) prima di setuser
+    # repos config ... (passato dalla lista ai repository) prima di config
     if [[ $1 == origin && -n ${MIRROR_ALL_USER_ORIGIN:-} ]]; then echo "$MIRROR_ALL_USER_ORIGIN"; return; fi
-    if [[ $1 != origin && -n ${MIRROR_ALL_USER_PERSONAL:-} ]]; then echo "$MIRROR_ALL_USER_PERSONAL"; return; fi
+    if [[ $1 == target && -n ${MIRROR_ALL_USER_TARGET:-} ]]; then echo "$MIRROR_ALL_USER_TARGET"; return; fi
     git config --global --get "$(role_key "$1")" 2>/dev/null || true
 }
 
@@ -1077,14 +1102,14 @@ use_account() {
     u=$(role_user "$role")
     [[ -n $u ]] || return 0
     [[ $u == "$GH_CUR_USER" ]] && return 0
-    label=$([[ $role == origin ]] && echo "origin" || echo "destinazione")
+    label=$role
     command -v gh >/dev/null 2>&1 || die "'gh' non trovato nel PATH: serve per attivare l'account '$u' ($label)."
     local cur
     cur=$(gh_active_user)
     [[ -n $GH_ORIG_USER ]] || GH_ORIG_USER=${cur:--}
     if [[ $cur != "$u" ]]; then
         gh_has_account "$u" \
-            || die "Account gh '$u' ($label) non loggato su $GH_HOSTNAME: esegui 'gh auth login' con quell'account (vedi '$SCRIPT_NAME setuser')."
+            || die "Account gh '$u' ($label) non loggato su $GH_HOSTNAME: esegui 'gh auth login' con quell'account (vedi '$SCRIPT_NAME config')."
         gh auth switch --hostname "$GH_HOSTNAME" --user "$u" >/dev/null 2>&1 \
             || die "gh auth switch --user $u fallito."
         log_info "Account gh per $label: $u"
@@ -1103,84 +1128,106 @@ restore_account() {
     GH_CUR_USER=$GH_ORIG_USER
 }
 
-# manage_users — comando 'setuser'
-manage_users() {
-    local role=${SUB_ARGS[0]:-} val=${SUB_ARGS[1]:-} key r u
-    if [[ -z $role ]]; then
-        printf '%sAccount gh per lato%s (git config --global):\n' "$C_BOLD" "$C_NC"
-        for r in origin remote-personal; do
-            u=$(role_user "$r")
-            printf '  %-16s %s\n' "$r" "${u:-(non impostato: account attivo)}"
-        done
-        if command -v gh >/dev/null 2>&1; then
-            printf '%sAccount loggati in gh%s (%s):\n' "$C_BOLD" "$C_NC" "$GH_HOSTNAME"
-            gh auth status --hostname "$GH_HOSTNAME" 2>&1 \
-                | sed -nE 's/.*Logged in to [^ ]+ (account|as) ([^ ]+).*/\2/p' | sed 's/^/  /'
-            printf 'Attivo ora: %s\n' "$(gh_active_user)"
-        else
-            printf "gh non trovato nel PATH.\n"
-        fi
-        return 0
-    fi
-    case $role in
-        origin|remote) role=origin ;;
-        remote-personal|personal|dest|destinazione|"$REMOTE_NAME") role="remote-personal" ;;
-        *) log_error "Lato sconosciuto: '$role' (origin/remote o remote-personal/personal)"; setuser_usage >&2; exit 2 ;;
+# config_side ARG — "origin" o "target" (accetta anche il nome del remote di
+# destinazione); altrimenti esce con errore.
+config_side() {
+    case $1 in
+        origin) echo origin ;;
+        target|"$TARGET_REMOTE") echo target ;;
+        *) log_error "Lato sconosciuto: '$1' (origin oppure target)"; config_usage >&2; exit 2 ;;
     esac
-    key=$(role_key "$role")
-    [[ -n $val ]] || die "Manca l'utente: $SCRIPT_NAME setuser $role UTENTE (oppure --unset)."
-    (( ${#SUB_ARGS[@]} <= 2 )) || die "Troppi argomenti per setuser."
-    if [[ $val == --unset ]]; then
-        if [[ -z $(role_user "$role") ]]; then
-            log_info "Nessun account impostato per $role."
-            return 0
-        fi
-        run git config --global --unset "$key" || die "Impossibile modificare la config globale di git."
-        log_ok "$role: account attivo (impostazione rimossa)"
-        return 0
-    fi
-    if command -v gh >/dev/null 2>&1 && ! gh_has_account "$val"; then
-        log_warn "L'account '$val' non risulta loggato in gh su $GH_HOSTNAME: prima di usarlo esegui 'gh auth login'."
-    fi
-    run git config --global "$key" "$val" || die "Impossibile modificare la config globale di git."
-    log_ok "$role: $val"
 }
 
-# manage_owners — comando 'owner': proprietari globali dei due lati, con
-# l'account gh di ciascuno (stesse chiavi di setuser).
-manage_owners() {
-    local side=${SUB_ARGS[0]:-} o=${SUB_ARGS[1]:-} u=${SUB_ARGS[2]:-} r key
+# show_config — owner e account gh dei due lati, account loggati in gh
+show_config() {
+    local r o u
+    printf '%sOwner e account gh dei due lati%s (git config --global):\n' "$C_BOLD" "$C_NC"
+    for r in origin target; do
+        o=$(git config --global --get "mirror-all.owner.$r" 2>/dev/null || true)
+        u=$(role_user "$r")
+        printf '  %-7s owner: %-20s account gh: %s\n' "$r" "${o:-(non dichiarato)}" "${u:-(account attivo)}"
+    done
+    if command -v gh >/dev/null 2>&1; then
+        printf '%sAccount loggati in gh%s (%s):\n' "$C_BOLD" "$C_NC" "$GH_HOSTNAME"
+        gh auth status --hostname "$GH_HOSTNAME" 2>&1 \
+            | sed -nE 's/.*Logged in to [^ ]+ (account|as) ([^ ]+).*/\2/p' | sed 's/^/  /'
+        printf 'Attivo ora: %s\n' "$(gh_active_user)"
+    else
+        printf "gh non trovato nel PATH.\n"
+    fi
+}
+
+# cmd_config — comando 'config': owner e account gh globali dei due lati.
+#   config                              mostra
+#   config LATO OWNER [GH_USER]         owner (e account)
+#   config LATO --user GH_USER          solo l'account
+#   config LATO --unset [owner|user]    toglie owner e/o account
+cmd_config() {
+    local side=${SUB_ARGS[0]:-} o=${SUB_ARGS[1]:-} u=${SUB_ARGS[2]:-} other key cur
     if [[ -z $side ]]; then
-        printf '%sProprietari dei due lati%s (git config --global):\n' "$C_BOLD" "$C_NC"
-        local gh_user
-        for r in origin personal; do
-            key=$([[ $r == origin ]] && echo origin || echo remote-personal)
-            gh_user=$(role_user "$key")
-            printf '  %-9s %s%s\n' "$r" "$(git config --global --get "mirror-all.owner.$r" 2>/dev/null || echo '(non dichiarato)')" \
-                "${gh_user:+ · account gh: $gh_user}"
-        done
+        [[ -z $CFG_USER && -z $CFG_UNSET ]] || die "Indica il lato: $SCRIPT_NAME config origin|target ..."
+        show_config
         return 0
     fi
-    (( ${#SUB_ARGS[@]} <= 3 )) || die "Troppi argomenti: $SCRIPT_NAME owner origin|personal OWNER [UTENTE_GH]."
-    case $side in
-        origin|remote) side=origin key=origin ;;
-        personal|remote-personal|"$REMOTE_NAME") side=personal key=remote-personal ;;
-        *) die "Lato sconosciuto: '$side' (origin oppure personal)." ;;
-    esac
-    [[ -n $o ]] || die "Manca il proprietario: $SCRIPT_NAME owner $side OWNER [UTENTE_GH]."
-    if [[ $o == --unset ]]; then
-        run git config --global --unset "mirror-all.owner.$side" || true
-        log_ok "$side: proprietario rimosso"
+    side=$(config_side "$side")
+    (( ${#SUB_ARGS[@]} <= 3 )) || die "Troppi argomenti: $SCRIPT_NAME config $side OWNER [GH_USER]."
+    key=$(role_key "$side")
+    if [[ -n $CFG_UNSET ]]; then
+        [[ -z $o && -z $CFG_USER ]] || die "--unset non accetta altri argomenti: $SCRIPT_NAME config $side --unset [owner|user]."
+        if [[ $CFG_UNSET != user ]]; then
+            if git config --global --get "mirror-all.owner.$side" >/dev/null 2>&1; then
+                run git config --global --unset "mirror-all.owner.$side" || die "Impossibile modificare la config globale di git."
+                log_ok "$side: owner rimosso"
+            else
+                log_info "$side: nessun owner dichiarato."
+            fi
+        fi
+        if [[ $CFG_UNSET != owner ]]; then
+            if git config --global --get "$key" >/dev/null 2>&1; then
+                run git config --global --unset "$key" || die "Impossibile modificare la config globale di git."
+                log_ok "$side: account gh rimosso (si usa l'account attivo)"
+            else
+                log_info "$side: nessun account gh impostato."
+            fi
+        fi
         return 0
     fi
-    local other
-    other=$(git config --global --get "mirror-all.owner.$([[ $side == origin ]] && echo personal || echo origin)" 2>/dev/null || true)
-    [[ ${other,,} != "${o,,}" ]] || die "origin e personal non possono avere lo stesso proprietario ($o)."
-    run git config --global "mirror-all.owner.$side" "$o" || die "Impossibile modificare la config globale di git."
+    [[ -z $u || -z $CFG_USER ]] || die "Indica l'account gh una volta sola (GH_USER oppure --user)."
+    u=${u:-$CFG_USER}
+    if [[ -z $o && -z $u ]]; then
+        show_config
+        return 0
+    fi
+    if [[ -n $o ]]; then
+        other=$(git config --global --get "mirror-all.owner.$([[ $side == origin ]] && echo target || echo origin)" 2>/dev/null || true)
+        [[ ${other,,} != "${o,,}" ]] || die "origin e target non possono avere lo stesso owner ($o)."
+        run git config --global "mirror-all.owner.$side" "$o" || die "Impossibile modificare la config globale di git."
+    fi
     if [[ -n $u ]]; then
-        run git config --global "$(role_key "$key")" "$u" || die "Impossibile modificare la config globale di git."
+        if command -v gh >/dev/null 2>&1 && ! gh_has_account "$u"; then
+            log_warn "L'account '$u' non risulta loggato in gh su $GH_HOSTNAME: prima di usarlo esegui 'gh auth login'."
+        fi
+        run git config --global "$key" "$u" || die "Impossibile modificare la config globale di git."
     fi
-    log_ok "$side: proprietario $o${u:+ · account gh $u}"
+    cur=$(git config --global --get "mirror-all.owner.$side" 2>/dev/null || true)
+    $DRY_RUN && cur=${o:-$cur}
+    log_ok "$side: owner ${cur:-(non dichiarato)}${u:+ · account gh $u}"
+}
+
+# warn_legacy_config — chiavi delle versioni private precedenti (personal,
+# remote-personal): non sono più lette, lo dice con il comando per migrare.
+warn_legacy_config() {
+    local o u
+    o=$(git config --global --get mirror-all.owner.personal 2>/dev/null || true)
+    u=$(git config --global --get mirror-all.user.remote-personal 2>/dev/null || true)
+    [[ -n $o || -n $u ]] || return 0
+    log_warn "Config di una versione precedente ignorata (mirror-all.owner.personal / mirror-all.user.remote-personal)."
+    if [[ -n $o ]]; then
+        log_warn "  → $SCRIPT_NAME config target $o${u:+ $u} && git config --global --unset mirror-all.owner.personal"
+    fi
+    if [[ -n $u ]]; then
+        log_warn "  → $SCRIPT_NAME config target --user $u && git config --global --unset mirror-all.user.remote-personal"
+    fi
 }
 
 # print_banner ORIGIN_URL — intestazione: la prima riga dice su quale
@@ -1188,9 +1235,9 @@ manage_owners() {
 print_banner() {
     local cmd=$COMMAND mode opts=()
     [[ $cmd == all ]] && cmd="sync + mirror"
-    if [[ $COMMAND == report || $COMMAND == compare ]]; then
-        mode="sola lettura (scarica solo i branch di $PERS in $REMOTE_NAME/*)"
-        [[ $COMMAND == report ]] && mode="sola lettura"
+    if [[ $COMMAND == status || $COMMAND == compare ]]; then
+        mode="sola lettura (scarica solo i branch di target in $TARGET_REMOTE/*)"
+        [[ $COMMAND == status ]] && mode="sola lettura"
     elif $DRY_RUN; then
         mode="DRY-RUN (nessuna modifica)"
     else
@@ -1227,7 +1274,7 @@ preflight() {
     # 'sync' legge solo da origin con le credenziali git: gh non serve.
     local bin
     local -a bins=(git)
-    [[ $COMMAND == sync || $COMMAND == report ]] || bins+=(gh)
+    [[ $COMMAND == sync || $COMMAND == status ]] || bins+=(gh)
     for bin in "${bins[@]}"; do
         command -v "$bin" >/dev/null 2>&1 || die "'$bin' non trovato nel PATH."
     done
@@ -1280,7 +1327,7 @@ preflight_mirror() {
     fi
 
     log_kv "Destinazione:" "$OWNER/$MAIN_REPO_NAME"
-    log_kv "Remote:" "$REMOTE_NAME → $(dest_url "$MAIN_REPO_NAME")"
+    log_kv "Remote:" "$TARGET_REMOTE → $(dest_url "$MAIN_REPO_NAME")"
     log_kv "Nuovi repo:" "$VISIBILITY"
     log_kv "Actions:" "$($DISABLE_ACTIONS && echo 'disabilitate sulla destinazione' || echo 'lasciate come sono (--keep-actions)')"
     log_kv "Cancellazioni:" "$($PRUNE && echo 'sì (--prune): copia 1:1' || echo 'no (senza --prune)')"
@@ -1755,6 +1802,58 @@ prune_local_branch() {
     run_quiet git -C "$path" branch -D "$b"
 }
 
+# sync_submodule_url PARENT_ABS SM_NAME CHILD_ABS — al posto di 'git submodule
+# sync': scrive l'URL del sottomodulo SM_NAME in submodule.<nome>.url del padre
+# e nel remote sorgente del sottomodulo (se inizializzato).
+# git risolve gli URL relativi (../repo) rispetto al remote del branch
+# corrente del padre ('origin' con HEAD staccato): se quel branch segue il
+# target, ogni sottomodulo finirebbe con origin = target. Qui un URL relativo
+# si risolve sempre rispetto al remote sorgente del padre. Il remote di
+# destinazione del sottomodulo non viene mai toccato.
+# In errore imposta LAST_MSG e ritorna 1.
+sync_submodule_url() {
+    local parent=$1 sm_name=$2 child_abs=$3 declared base url cur up_remote child_src have
+    declared=$(submodule_url_by_name "$parent" "$sm_name")
+    [[ -n $declared ]] || return 0
+    url=$declared
+    if ! is_external_url "$declared"; then
+        base=$(source_url "$parent") || { LAST_MSG="remote sorgente del repository padre non determinabile"; return 1; }
+        url=$(resolve_submodule_url "$base" "$declared")
+        # Il branch corrente del padre segue un altro remote: git avrebbe
+        # risolto l'URL rispetto a quello.
+        cur=$(git -C "$parent" symbolic-ref -q --short HEAD 2>/dev/null || true)
+        up_remote=""
+        [[ -z $cur ]] || up_remote=$(git -C "$parent" config --get "branch.$cur.remote" 2>/dev/null || true)
+        if [[ -n $up_remote && $up_remote != "$(source_remote "$parent")" && -z ${SUBSYNC_WARNED[$parent]:-} ]]; then
+            SUBSYNC_WARNED[$parent]=1
+            log_warn "Il branch corrente '$cur' segue '$up_remote', non il remote sorgente: gli URL relativi dei sottomoduli li risolvo rispetto alla sorgente (git li risolverebbe rispetto a '$up_remote')."
+        fi
+    fi
+    have=$(git -C "$parent" config --get "submodule.$sm_name.url" 2>/dev/null || true)
+    if [[ $have != "$url" ]]; then
+        [[ -z $have ]] || log_info "URL del sottomodulo: $have → $url"
+        run git -C "$parent" config "submodule.$sm_name.url" "$url" \
+            || { LAST_MSG="impossibile impostare submodule.$sm_name.url"; return 1; }
+    fi
+    [[ -e $child_abs/.git ]] || return 0
+    # Remote sorgente del sottomodulo: quello risolto dalle regole di sempre,
+    # altrimenti 'origin' (es. origin che punta al target: va riportato qui).
+    child_src=$(source_remote "$child_abs" 2>/dev/null) || child_src=""
+    if [[ -z $child_src ]] && git -C "$child_abs" remote get-url origin >/dev/null 2>&1; then
+        child_src=origin
+    fi
+    if [[ -z $child_src || $child_src == "$TARGET_REMOTE" ]]; then
+        return 0
+    fi
+    have=$(git -C "$child_abs" remote get-url "$child_src" 2>/dev/null || true)
+    if [[ $have != "$url" ]]; then
+        log_action "Remote '$child_src' del sottomodulo: $have → $url"
+        run git -C "$child_abs" remote set-url "$child_src" "$url" \
+            || { LAST_MSG="impossibile aggiornare il remote '$child_src' del sottomodulo"; return 1; }
+    fi
+}
+declare -A SUBSYNC_WARNED=()
+
 # sync_tree REL KIND
 # Allinea il repository REL e poi, ricorsivamente, i suoi sottomoduli. Il padre
 # viene allineato PRIMA dei figli: così 'submodule update' porta ogni
@@ -1828,8 +1927,8 @@ sync_tree() {
             fi
         fi
         log_action "Submodule update (commit registrato in $(if [[ $rel == . ]]; then echo root; else echo "$rel"; fi))"
-        run git -C "$abs" submodule sync --quiet -- "$sm_path" \
-            || log_warn "git submodule sync ha restituito errori."
+        sync_submodule_url "$abs" "$sm_name" "$child_abs" \
+            || { log_error "FAIL: $LAST_MSG"; record sync sub "$child_name" "$child" FAIL "$LAST_MSG"; continue; }
         if ! run git -C "$abs" submodule update --init -- "$sm_path"; then
             local hint=""
             [[ -e "$child_abs/.git" ]] && hint=$(corruption_hint "$child_abs")
@@ -2044,7 +2143,7 @@ sync_extra() {
     return 1
 }
 
-phase_sync() {
+cmd_sync() {
     log_step "Step 1 · sync (locale ← $ORIGIN_NAME)"
     use_account origin
     sync_tree "." root
@@ -2104,7 +2203,7 @@ push_mirror() {
     # a. Push branch SENZA prune: crea/aggiorna tutti i branch (anche un
     #    eventuale nuovo default) senza ancora cancellare nulla.
     log_action "Push branch (create/update)"
-    run git -C "$path" push "${quiet[@]}" --force --atomic "$REMOTE_NAME" "${branch_refspec[@]}" \
+    run git -C "$path" push "${quiet[@]}" --force --atomic "$TARGET_REMOTE" "${branch_refspec[@]}" \
         || { LAST_MSG="push dei branch fallito"; return 1; }
 
     # b. Default branch allineato prima del prune (GitHub non cancella il default).
@@ -2113,15 +2212,15 @@ push_mirror() {
     # c. Tag; prune sulla destinazione solo con --prune.
     if ! $PRUNE; then
         log_action "Push tag (create/update, senza prune)"
-        run git -C "$path" push "${quiet[@]}" --force --atomic "$REMOTE_NAME" "${tag_refspec[@]}" \
+        run git -C "$path" push "${quiet[@]}" --force --atomic "$TARGET_REMOTE" "${tag_refspec[@]}" \
             || { LAST_MSG="push dei tag fallito"; return 1; }
         return 0
     fi
     log_action "Push branch con prune"
-    run git -C "$path" push "${quiet[@]}" --force --prune --atomic "$REMOTE_NAME" "${branch_refspec[@]}" \
+    run git -C "$path" push "${quiet[@]}" --force --prune --atomic "$TARGET_REMOTE" "${branch_refspec[@]}" \
         || { LAST_MSG="push/prune dei branch fallito"; return 1; }
     log_action "Push tag con prune"
-    run git -C "$path" push "${quiet[@]}" --force --prune --atomic "$REMOTE_NAME" "${tag_refspec[@]}" \
+    run git -C "$path" push "${quiet[@]}" --force --prune --atomic "$TARGET_REMOTE" "${tag_refspec[@]}" \
         || { LAST_MSG="push/prune dei tag fallito"; return 1; }
 }
 
@@ -2329,16 +2428,16 @@ mirror_repo() {
     fi
 
     # 4. Remote di destinazione (match esatto sul nome)
-    if current=$(git -C "$path" remote get-url "$REMOTE_NAME" 2>/dev/null); then
+    if current=$(git -C "$path" remote get-url "$TARGET_REMOTE" 2>/dev/null); then
         if [[ $current != "$url" ]]; then
-            log_action "Aggiorno URL di $REMOTE_NAME: $current → $url"
-            run git -C "$path" remote set-url "$REMOTE_NAME" "$url" || { LAST_MSG="set-url fallito"; return 1; }
+            log_action "Aggiorno URL di $TARGET_REMOTE: $current → $url"
+            run git -C "$path" remote set-url "$TARGET_REMOTE" "$url" || { LAST_MSG="set-url fallito"; return 1; }
         else
-            log_debug "Remote $REMOTE_NAME già configurato."
+            log_debug "Remote $TARGET_REMOTE già configurato."
         fi
     else
-        log_action "Aggiungo remote $REMOTE_NAME → $url"
-        run git -C "$path" remote add "$REMOTE_NAME" "$url" || { LAST_MSG="remote add fallito"; return 1; }
+        log_action "Aggiungo remote $TARGET_REMOTE → $url"
+        run git -C "$path" remote add "$TARGET_REMOTE" "$url" || { LAST_MSG="remote add fallito"; return 1; }
     fi
 
     # Origin vuoto: niente da pushare. Se la destinazione ha già dei branch lo
@@ -2351,7 +2450,7 @@ mirror_repo() {
             log_warn "La destinazione ha $dest_refs branch ma origin è vuoto: lasciati com'erano (controlla a mano)."
             LAST_MSG="origin vuoto · destinazione con $dest_refs branch, non toccati"
         else
-            LAST_MSG="origin vuoto · repo vuoto su personal$($DRY_RUN && echo ' (simulato)')"
+            LAST_MSG="origin vuoto · repo vuoto sul target$($DRY_RUN && echo ' (simulato)')"
         fi
         return 0
     fi
@@ -2534,9 +2633,9 @@ mirror_submodules() {
     done
 }
 
-phase_mirror() {
+cmd_mirror() {
     log_step "Step 2 · mirror (locale → destinazione, $($PRUNE && echo 'con prune' || echo 'senza prune'))"
-    use_account remote-personal
+    use_account target
     preflight_mirror
 
     log_repo "$MAIN_REPO_NAME → $OWNER/$MAIN_REPO_NAME" "."
@@ -2617,7 +2716,7 @@ print_summary() {
 
     local phase ok fail skip diff total root_status fails=0 overall=OK res_lines=""
     printf '\n'
-    for phase in sync mirror unmirror report compare push remotes fix-remotes; do
+    for phase in sync mirror unmirror status compare push remotes; do
         ok=0 fail=0 skip=0 diff=0 total=0 root_status=""
         for i in "${!R_STATUS[@]}"; do
             [[ ${R_PHASE[$i]} == "$phase" ]] || continue
@@ -2632,10 +2731,10 @@ print_summary() {
         done
         [[ -n $root_status ]] || continue
         printf '%-9s root %s · sottomoduli %d: %s%d OK%s, ' "$phase" "$root_status" "$total" "$C_GREEN" "$ok" "$C_NC"
-        [[ $phase == report || $phase == compare || $phase == remotes ]] && printf '%s%d DIFF%s, ' "$C_YELLOW" "$diff" "$C_NC"
+        [[ $phase == status || $phase == compare || $phase == remotes ]] && printf '%s%d DIFF%s, ' "$C_YELLOW" "$diff" "$C_NC"
         printf '%s%d FAIL%s, %s%d SKIP%s\n' "$C_RED" "$fail" "$C_NC" "$C_YELLOW" "$skip" "$C_NC"
         res_lines+="$phase root $root_status · sottomoduli $total: $ok OK, "
-        [[ $phase == report || $phase == compare || $phase == remotes ]] && res_lines+="$diff DIFF, "
+        [[ $phase == status || $phase == compare || $phase == remotes ]] && res_lines+="$diff DIFF, "
         res_lines+="$fail FAIL, $skip SKIP"$'\n'
         if [[ $root_status == FAIL ]] || (( fail > 0 )); then
             overall=FAIL
@@ -2687,8 +2786,8 @@ print_summary() {
 
 REPORT_LIST_MAX=10   # senza --verbose, quanti elementi elencare per categoria
 
-# report_list TITOLO COLORE ELEMENTI... — elenco compatto (tutto con --verbose)
-report_list() {
+# ui_list TITOLO COLORE ELEMENTI... — elenco compatto (tutto con --verbose)
+ui_list() {
     local title=$1 color=$2 n=0 item
     shift 2
     (( $# > 0 )) || return 0
@@ -2702,8 +2801,8 @@ report_list() {
     done
 }
 
-# report_repo PATH REL NAME — stampa il report di un repository e lo registra
-report_repo() {
+# status_repo PATH REL NAME — stampa il report di un repository e lo registra
+status_repo() {
     local path=$1 rel=$2 name=$3
     local fetch_head last_fetch ORIGIN_NAME
     ORIGIN_NAME=$(source_remote "$path") || ORIGIN_NAME=origin
@@ -2803,11 +2902,11 @@ report_repo() {
         print_wrapped 6 "$n_stale ref $ORIGIN_NAME/* locali non esistono più su $ORIGIN_NAME · sync li rimuove"
         printf '%s' "$C_NC"
     fi
-    report_list "↓ aggiorna " "$C_YELLOW" "${behind[@]}"
-    report_list "↑ avanti   " "$C_YELLOW" "${ahead[@]}"
-    report_list "✘ rimosso  " "$C_RED" "${gone[@]}"
-    report_list "· locale   " "$C_DIM" "${noup[@]}"
-    $VERBOSE && report_list "✔ allineato" "$C_GREEN" "${aligned[@]}"
+    ui_list "↓ aggiorna " "$C_YELLOW" "${behind[@]}"
+    ui_list "↑ avanti   " "$C_YELLOW" "${ahead[@]}"
+    ui_list "✘ rimosso  " "$C_RED" "${gone[@]}"
+    ui_list "· locale   " "$C_DIM" "${noup[@]}"
+    $VERBOSE && ui_list "✔ allineato" "$C_GREEN" "${aligned[@]}"
     if (( ${#gone[@]} > 0 )); then
         printf '%s' "$C_DIM"
         print_wrapped 6 "→ sync --prune-local elimina i branch con upstream rimosso · backup se hanno commit solo locali"
@@ -2819,10 +2918,10 @@ report_repo() {
 
     # --- origin ↔ destinazione
     local url out expected actual status=OK dest_note
-    use_account remote-personal
-    if ! url=$(git -C "$path" remote get-url "$REMOTE_NAME" 2>/dev/null); then
-        printf '  %s%s ↔ destinazione%s: nessun remote %s (mai copiato: esegui mirror)\n' "$C_BOLD" "$ORIGIN_NAME" "$C_NC" "$REMOTE_NAME"
-        dest_note="nessun remote $REMOTE_NAME"
+    use_account target
+    if ! url=$(git -C "$path" remote get-url "$TARGET_REMOTE" 2>/dev/null); then
+        printf '  %s%s ↔ destinazione%s: nessun remote %s (mai copiato: esegui mirror)\n' "$C_BOLD" "$ORIGIN_NAME" "$C_NC" "$TARGET_REMOTE"
+        dest_note="nessun remote $TARGET_REMOTE"
         status=DIFF
     elif ! out=$(GIT_TERMINAL_PROMPT=0 git ls-remote --heads --tags "$url" 2>&1); then
         printf '  %s%s ↔ destinazione%s (%s): non raggiungibile: %s\n' "$C_BOLD" "$ORIGIN_NAME" "$C_NC" "$url" "$(remote_error "$out")"
@@ -2867,10 +2966,10 @@ report_repo() {
             print_wrapped 4 "$dest_src"
         fi
         print_wrapped 4 "allineati $n_same · da creare ${#to_create[@]} · da aggiornare ${#to_update[@]} · da riscrivere ${#to_rewrite[@]} · solo sulla destinazione ${#only_dest[@]}"
-        report_list "+ da creare" "$C_GREEN" "${to_create[@]}"
-        report_list "~ aggiorna " "$C_YELLOW" "${to_update[@]}"
-        report_list "⚠ riscrive " "$C_RED" "${to_rewrite[@]}"
-        report_list "✘ solo dest" "$C_RED" "${only_dest[@]}"
+        ui_list "+ da creare" "$C_GREEN" "${to_create[@]}"
+        ui_list "~ aggiorna " "$C_YELLOW" "${to_update[@]}"
+        ui_list "⚠ riscrive " "$C_RED" "${to_rewrite[@]}"
+        ui_list "✘ solo dest" "$C_RED" "${only_dest[@]}"
         if (( ${#only_dest[@]} > 0 )); then
             printf '      %s→ mirror --prune li cancella dalla destinazione%s\n' "$C_DIM" "$C_NC"
         fi
@@ -2883,10 +2982,10 @@ report_repo() {
 
     kind=sub
     [[ $rel == "." ]] && kind=root
-    record report "$kind" "$name" "$rel" "$status" "locale: $local_note · destinazione: $dest_note"
+    record status "$kind" "$name" "$rel" "$status" "locale: $local_note · destinazione: $dest_note"
 }
 
-phase_report() {
+cmd_status() {
     log_step "Report branch (sola lettura)"
     local -a rels=(".")
     if $WITH_SUBMODULES; then
@@ -2901,7 +3000,7 @@ phase_report() {
         if [[ $rel != "." ]]; then
             if is_excluded "$rel"; then
                 log_skip "$rel" "escluso (--exclude)"
-                record report sub "-" "$rel" SKIP "escluso (--exclude)"
+                record status sub "-" "$rel" SKIP "escluso (--exclude)"
                 continue
             fi
             if ! $INCLUDE_EXTERNAL; then
@@ -2911,7 +3010,7 @@ phase_report() {
                 fi
                 if is_under_external "$rel"; then
                     log_skip "$rel" "sottomodulo esterno (URL assoluto)"
-                    record report sub "-" "$rel" SKIP "esterno (URL assoluto)"
+                    record status sub "-" "$rel" SKIP "esterno (URL assoluto)"
                     continue
                 fi
             fi
@@ -2922,9 +3021,9 @@ phase_report() {
         COVERED_URLS[$(normalize_url "$origin_url")]=$rel
         TREE_RELS+=("$rel")
         log_repo "$name" "$rel"
-        report_repo "$abs" "$rel" "$name"
+        status_repo "$abs" "$rel" "$name"
     done
-    $WITH_SUBMODULES && for_each_extra report_extra
+    $WITH_SUBMODULES && for_each_extra status_extra
     return 0
 }
 
@@ -2968,17 +3067,17 @@ tree_rels() {
     done
 }
 
-# fetch_personal PATH — scarica i branch della destinazione in
+# fetch_target PATH — scarica i branch della destinazione in
 # refs/remotes/<remote>/* (solo quel namespace: né origin né i branch locali né
 # la working tree cambiano). Ritorna 2 se il remote non c'è, 1 se fallisce.
-fetch_personal() {
+fetch_target() {
     local path=$1 out
-    git -C "$path" remote get-url "$REMOTE_NAME" >/dev/null 2>&1 \
-        || { LAST_MSG="nessun remote $REMOTE_NAME (mai copiato: esegui mirror)"; return 2; }
-    log_debug "\$ git -C $path fetch $REMOTE_NAME --prune --force --no-tags --no-recurse-submodules +refs/heads/*:refs/remotes/$REMOTE_NAME/*"
-    if ! out=$(GIT_TERMINAL_PROMPT=0 git -C "$path" fetch "$REMOTE_NAME" --prune --force --no-tags \
-                   --no-recurse-submodules --quiet "+refs/heads/*:refs/remotes/$REMOTE_NAME/*" 2>&1); then
-        LAST_MSG="$REMOTE_NAME non raggiungibile: $(remote_error "$out")"
+    git -C "$path" remote get-url "$TARGET_REMOTE" >/dev/null 2>&1 \
+        || { LAST_MSG="nessun remote $TARGET_REMOTE (mai copiato: esegui mirror)"; return 2; }
+    log_debug "\$ git -C $path fetch $TARGET_REMOTE --prune --force --no-tags --no-recurse-submodules +refs/heads/*:refs/remotes/$TARGET_REMOTE/*"
+    if ! out=$(GIT_TERMINAL_PROMPT=0 git -C "$path" fetch "$TARGET_REMOTE" --prune --force --no-tags \
+                   --no-recurse-submodules --quiet "+refs/heads/*:refs/remotes/$TARGET_REMOTE/*" 2>&1); then
+        LAST_MSG="$TARGET_REMOTE non raggiungibile: $(remote_error "$out")"
         return 1
     fi
 }
@@ -3002,18 +3101,18 @@ branch_relation() {
     fi
 }
 
-# side_name ARG — "origin" o "personal" (accetta anche remote, remote-personal,
-# il nome del remote di destinazione); altrimenti esce con errore.
+# side_name ARG — "origin" o "target" (accetta anche il nome del remote di
+# destinazione); altrimenti esce con errore.
 side_name() {
     case $1 in
-        origin|remote) echo origin ;;
-        personal|remote-personal|"$REMOTE_NAME"|"$PERS") echo personal ;;
-        *) die "Lato sconosciuto: '$1' (origin oppure $PERS)." ;;
+        origin) echo origin ;;
+        target|"$TARGET_REMOTE") echo target ;;
+        *) die "Lato sconosciuto: '$1' (origin oppure target)." ;;
     esac
 }
-side_label() { [[ $1 == origin ]] && echo origin || echo "$PERS"; }
-side_ns()    { [[ $1 == origin ]] && echo "$ORIGIN_NAME" || echo "$REMOTE_NAME"; }   # namespace refs/remotes/<ns>/
-side_role()  { [[ $1 == origin ]] && echo origin || echo remote-personal; }          # account di setuser
+side_label() { [[ $1 == origin ]] && echo origin || echo "target"; }
+side_ns()    { [[ $1 == origin ]] && echo "$ORIGIN_NAME" || echo "$TARGET_REMOTE"; }   # namespace refs/remotes/<ns>/
+side_role()  { [[ $1 == origin ]] && echo origin || echo target; }          # account di config
 
 # side_args — lati di compare/push da SUB_ARGS: CMP_FROM, CMP_TO (vuoti =
 # entrambe le direzioni, solo per compare) e in SUB_ARGS restano i branch.
@@ -3022,22 +3121,22 @@ side_args() {
     if (( ${#SUB_ARGS[@]} >= 2 )); then
         CMP_FROM=$(side_name "${SUB_ARGS[0]}") || exit 2
         CMP_TO=$(side_name "${SUB_ARGS[1]}") || exit 2
-        [[ $CMP_FROM != "$CMP_TO" ]] || die "I due lati devono essere diversi: origin e $PERS."
+        [[ $CMP_FROM != "$CMP_TO" ]] || die "I due lati devono essere diversi: origin e target."
         SUB_ARGS=("${SUB_ARGS[@]:2}")
     elif (( ${#SUB_ARGS[@]} == 1 )); then
-        die "Indica entrambi i lati: $SCRIPT_NAME $COMMAND origin $PERS oppure $SCRIPT_NAME $COMMAND $PERS origin."
+        die "Indica entrambi i lati: $SCRIPT_NAME $COMMAND origin target oppure $SCRIPT_NAME $COMMAND target origin."
     fi
 }
 
-phase_compare() {
+cmd_compare() {
     side_args
-    (( ${#SUB_ARGS[@]} == 0 )) || die "compare accetta solo i due lati (es. $SCRIPT_NAME compare $PERS origin)."
+    (( ${#SUB_ARGS[@]} == 0 )) || die "compare accetta solo i due lati (es. $SCRIPT_NAME compare target origin)."
     if [[ -n $CMP_FROM ]]; then
         log_step "Confronto: cosa ha $(side_label "$CMP_FROM") in più di $(side_label "$CMP_TO")"
     else
-        log_step "Confronto origin ↔ $PERS, nei due sensi"
+        log_step "Confronto origin ↔ target, nei due sensi"
     fi
-    log_info "origin: ref locali dell'ultimo sync · $PERS: scaricato ora ($REMOTE_NAME/*)."
+    log_info "origin: ref locali dell'ultimo sync · target: scaricato ora ($TARGET_REMOTE/*)."
     tree_rels compare
     local rel
     for rel in "${TREE_LIST[@]}"; do
@@ -3055,8 +3154,8 @@ compare_repo() {
     if ! ORIGIN_NAME=$(source_remote "$path"); then
         log_error "FAIL: $ORIGIN_NAME"; record compare "$kind" "$name" "$rel" FAIL "$ORIGIN_NAME"; return
     fi
-    use_account remote-personal
-    fetch_personal "$path" || rc=$?
+    use_account target
+    fetch_target "$path" || rc=$?
     if (( rc == 2 )); then
         printf '  %s\n' "$LAST_MSG"
         record compare "$kind" "$name" "$rel" DIFF "$LAST_MSG"; return
@@ -3065,7 +3164,7 @@ compare_repo() {
     fi
     local -A osha=() psha=()
     while IFS=$'\t' read -r b o; do [[ -n $b ]] && osha[$b]=$o; done < <(side_refs "$path" "$ORIGIN_NAME")
-    while IFS=$'\t' read -r b p; do [[ -n $b ]] && psha[$b]=$p; done < <(side_refs "$path" "$REMOTE_NAME")
+    while IFS=$'\t' read -r b p; do [[ -n $b ]] && psha[$b]=$p; done < <(side_refs "$path" "$TARGET_REMOTE")
     # po_*: personal ha in più (personal → origin) · op_*: origin ha in più (origin → personal)
     local -a same=() po=() po_names=() op=() op_names=() div=()
     while IFS= read -r b; do
@@ -3073,51 +3172,51 @@ compare_repo() {
         o=${osha[$b]:-} p=${psha[$b]:-}
         if [[ -z $p ]]; then op+=("$b · esiste solo su origin"); op_names+=("$b"); continue; fi
         if [[ -z $o ]]; then
-            po+=("$b · esiste solo su $PERS (mirror --prune lo cancellerebbe)"); po_names+=("$b"); continue
+            po+=("$b · esiste solo su target (mirror --prune lo cancellerebbe)"); po_names+=("$b"); continue
         fi
         r=$(branch_relation "$path" "$o" "$p")
         case $r in
             uguale) same+=("$b") ;;
             a\ *)   op+=("$b · origin ha ${r#a } commit in più"); op_names+=("$b") ;;
-            b\ *)   po+=("$b · $PERS ha ${r#b } commit in più"); po_names+=("$b") ;;
+            b\ *)   po+=("$b · target ha ${r#b } commit in più"); po_names+=("$b") ;;
             *)      r=${r#divergenti }
-                    div+=("$b · origin +${r% *}, $PERS +${r#* } · merge a mano") ;;
+                    div+=("$b · origin +${r% *}, target +${r#* } · merge a mano") ;;
         esac
     done < <(printf '%s\n' "${!osha[@]}" "${!psha[@]}" | sort -u)
 
     local show_po=true show_op=true
     [[ $CMP_FROM == origin ]] && show_po=false
-    [[ $CMP_FROM == personal ]] && show_op=false
-    local w=$(( ${#PERS} + 10 )) lbl_po lbl_op lbl_dv lbl_eq
-    lbl_po=$(pad "$PERS → origin" "$w")
-    lbl_op=$(pad "origin → $PERS" "$w")
+    [[ $CMP_FROM == target ]] && show_op=false
+    local w=$(( 6 + 10 )) lbl_po lbl_op lbl_dv lbl_eq
+    lbl_po=$(pad "target → origin" "$w")
+    lbl_op=$(pad "origin → target" "$w")
     lbl_dv=$(pad "⚠ divergenti" "$w")
     lbl_eq=$(pad "= uguale" "$w")
     local summary="uguali ${#same[@]}"
-    $show_po && summary+=" · $PERS → origin ${#po[@]}"
-    $show_op && summary+=" · origin → $PERS ${#op[@]}"
+    $show_po && summary+=" · target → origin ${#po[@]}"
+    $show_op && summary+=" · origin → target ${#op[@]}"
     summary+=" · divergenti ${#div[@]}"
     print_wrapped 4 "$summary"
-    $show_po && report_list "$lbl_po" "$C_GREEN" "${po[@]}"
-    $show_op && report_list "$lbl_op" "$C_CYAN" "${op[@]}"
-    report_list "$lbl_dv" "$C_RED" "${div[@]}"
-    $VERBOSE && report_list "$lbl_eq" "$C_DIM" "${same[@]}"
+    $show_po && ui_list "$lbl_po" "$C_GREEN" "${po[@]}"
+    $show_op && ui_list "$lbl_op" "$C_CYAN" "${op[@]}"
+    ui_list "$lbl_dv" "$C_RED" "${div[@]}"
+    $VERBOSE && ui_list "$lbl_eq" "$C_DIM" "${same[@]}"
     local where=""
     [[ $rel == . ]] || where=" (dalla root porta lo stesso branch anche nei sottomoduli; solo qui: -C $rel)"
     printf '%s' "$C_DIM"
     if $show_po && (( ${#po[@]} > 0 )); then
-        print_wrapped 6 "→ $PERS → origin: $SCRIPT_NAME push $PERS origin $(words "${po_names[@]}")$where"
+        print_wrapped 6 "→ target → origin: $SCRIPT_NAME push target origin $(words "${po_names[@]}")$where"
     fi
     if $show_op && (( ${#op[@]} > 0 )); then
-        print_wrapped 6 "→ origin → $PERS: $SCRIPT_NAME push origin $PERS $(words "${op_names[@]}")$where (oppure mirror per tutti)"
+        print_wrapped 6 "→ origin → target: $SCRIPT_NAME push origin target $(words "${op_names[@]}")$where (oppure mirror per tutti)"
     fi
     if (( ${#div[@]} > 0 )); then
         print_wrapped 6 "→ divergenti: nel repo fai merge (o rebase) dei due lati, pusha su origin, poi sync e mirror"
     fi
     printf '%s' "$C_NC"
     local status=OK note="uguali ${#same[@]}"
-    $show_po && note+=" · $PERS → origin ${#po[@]}"
-    $show_op && note+=" · origin → $PERS ${#op[@]}"
+    $show_po && note+=" · target → origin ${#po[@]}"
+    $show_op && note+=" · origin → target ${#op[@]}"
     note+=" · divergenti ${#div[@]}"
     local n_diff=${#div[@]}
     $show_po && n_diff=$(( n_diff + ${#po[@]} ))
@@ -3126,12 +3225,12 @@ compare_repo() {
     record compare "$kind" "$name" "$rel" "$status" "$note"
 }
 
-# phase_push — push DA A BRANCH...|--all: prima i sottomoduli, poi la root (i
+# cmd_push — push DA A BRANCH...|--all: prima i sottomoduli, poi la root (i
 # commit dei sottomoduli a cui punta la root arrivano prima della root).
-phase_push() {
+cmd_push() {
     side_args
-    [[ -n $CMP_FROM ]] || die "Indica la direzione: $SCRIPT_NAME push $PERS origin BRANCH... oppure $SCRIPT_NAME push origin $PERS BRANCH..."
-    $BRING_ALL || (( ${#SUB_ARGS[@]} > 0 )) \
+    [[ -n $CMP_FROM ]] || die "Indica la direzione: $SCRIPT_NAME push target origin BRANCH... oppure $SCRIPT_NAME push origin target BRANCH..."
+    $PUSH_ALL || (( ${#SUB_ARGS[@]} > 0 )) \
         || die "Indica i branch (oppure --all): $SCRIPT_NAME push $CMP_FROM $CMP_TO BRANCH... (vedi '$SCRIPT_NAME compare $(side_label "$CMP_FROM") $(side_label "$CMP_TO")')."
     log_step "push · $(side_label "$CMP_FROM") → $(side_label "$CMP_TO")"
     tree_rels push
@@ -3173,8 +3272,8 @@ push_repo() {
     from=$(side_label "$CMP_FROM") to=$(side_label "$CMP_TO")
     src_ns=$(side_ns "$CMP_FROM") dst_ns=$(side_ns "$CMP_TO")
     dst_remote=$dst_ns
-    use_account remote-personal
-    fetch_personal "$path" || rc=$?
+    use_account target
+    fetch_target "$path" || rc=$?
     if (( rc == 2 )); then
         log_skip "$rel" "$LAST_MSG"; record push "$kind" "$name" "$rel" SKIP "$LAST_MSG"; return
     elif (( rc != 0 )); then
@@ -3184,7 +3283,7 @@ push_repo() {
     while IFS=$'\t' read -r b s; do [[ -n $b ]] && ssha[$b]=$s; done < <(side_refs "$path" "$src_ns")
     while IFS=$'\t' read -r b d; do [[ -n $b ]] && dsha[$b]=$d; done < <(side_refs "$path" "$dst_ns")
     local -a want=()
-    if $BRING_ALL; then
+    if $PUSH_ALL; then
         for b in "${!ssha[@]}"; do
             if [[ -z ${dsha[$b]:-} ]] || [[ $(branch_relation "$path" "${ssha[$b]}" "${dsha[$b]}") == a\ * ]]; then
                 want+=("$b")
@@ -3262,23 +3361,25 @@ origin_url_for() {
     printf '%s%s/%s\n' "${rest%"$owner"}" "$ORIGIN_OWNER" "${url##*/}"
 }
 
-phase_remotes() {
+REMOTES_ACTION=check   # remotes check | fix
+cmd_remotes() {
+    REMOTES_ACTION=${SUB_ARGS[0]:-check}
     [[ -n $ORIGIN_OWNER && -n $OWNER ]] \
-        || die "Proprietari non dichiarati: $SCRIPT_NAME repos owner origin OWNER e repos owner personal OWNER (oppure --origin-owner OWNER --owner OWNER)."
+        || die "Owner non dichiarati: $SCRIPT_NAME config origin OWNER e $SCRIPT_NAME config target OWNER (o repos config, oppure --origin-owner OWNER --owner OWNER)."
     ROOT_PATH=$(git -C "$REPO_DIR" rev-parse --show-toplevel 2>/dev/null) \
         || die "'$REPO_DIR' non è dentro un working tree git."
     load_config_excludes
     REPO_LABEL=${ROOT_PATH##*/}
-    printf '%s▶ %s · %s%s · %s %s%s\n' "$C_BOLD" "$REPO_LABEL" "$COMMAND" "$($DRY_RUN && echo ' · dry-run')" \
+    printf '%s▶ %s · remotes %s%s · %s %s%s\n' "$C_BOLD" "$REPO_LABEL" "${SUB_ARGS[0]:-check}" "$($DRY_RUN && echo ' · dry-run')" \
         "$SCRIPT_NAME" "$VERSION" "$C_NC"
     log_kv "Cartella:" "$ROOT_PATH"
-    log_kv "Proprietari:" "origin = $ORIGIN_OWNER · personal = $OWNER"
+    log_kv "Proprietari:" "origin = $ORIGIN_OWNER · target = $OWNER"
     if [[ -z $URL_TEMPLATE ]] && command -v gh >/dev/null 2>&1; then
         GIT_PROTOCOL=$(gh config get git_protocol -h "$GH_HOSTNAME" 2>/dev/null || true)
         [[ $GIT_PROTOCOL == ssh ]] || GIT_PROTOCOL=https
     fi
-    log_step "Remote: origin → $ORIGIN_OWNER · $REMOTE_NAME → $OWNER"
-    tree_rels "$COMMAND"
+    log_step "Remote ($REMOTES_ACTION): origin → $ORIGIN_OWNER · $TARGET_REMOTE → $OWNER"
+    tree_rels remotes
     local rel
     for rel in "${TREE_LIST[@]}"; do
         remotes_repo "$(abs_path "$rel")" "$rel"
@@ -3286,7 +3387,7 @@ phase_remotes() {
     return 0
 }
 
-# remotes_repo PATH REL — mostra (remotes) o sistema (fix-remotes) i remote
+# remotes_repo PATH REL — mostra (remotes check) o sistema (remotes fix) i remote
 remotes_repo() {
     local path=$1 rel=$2 kind=sub r url owner o_rem="" p_rem="" desc="" name
     [[ $rel == . ]] && kind=root
@@ -3300,7 +3401,7 @@ remotes_repo() {
         if [[ ${owner,,} == "${ORIGIN_OWNER,,}" ]]; then
             [[ -z $o_rem || $r == origin ]] && o_rem=$r
         elif [[ ${owner,,} == "${OWNER,,}" ]]; then
-            [[ -z $p_rem || $r == "$REMOTE_NAME" ]] && p_rem=$r
+            [[ -z $p_rem || $r == "$TARGET_REMOTE" ]] && p_rem=$r
         fi
     done < <(git -C "$path" remote 2>/dev/null)
     name=$(repo_name_from_url "${r_url[${o_rem:-${p_rem:-origin}}]:-$rel}")
@@ -3308,25 +3409,41 @@ remotes_repo() {
     printf '    %s\n' "${desc:-nessun remote}"
     if [[ -z $o_rem && -z $p_rem ]]; then
         log_skip "$rel" "nessun remote verso $ORIGIN_OWNER o $OWNER"
-        record "$COMMAND" "$kind" "$name" "$rel" SKIP "nessun remote verso $ORIGIN_OWNER o $OWNER"
+        record remotes "$kind" "$name" "$rel" SKIP "nessun remote verso $ORIGIN_OWNER o $OWNER"
         return
     fi
 
-    # Piano: cosa va cambiato per arrivare a origin → ORIGIN_OWNER, REMOTE_NAME → OWNER
+    # Piano: cosa va cambiato per arrivare a origin → ORIGIN_OWNER, TARGET_REMOTE → OWNER
     local -a plan=() problems=()
-    local new_origin_url=""
-    if [[ $p_rem == origin ]]; then
-        problems+=("origin punta a $OWNER (personal)")
-        if [[ -n ${r_url[$REMOTE_NAME]:-} ]]; then
+    local new_origin_url="" fix_hint="" origin_to_target=false
+    if [[ -n ${r_url[origin]:-} && ${r_owner[origin],,} == "${OWNER,,}" && -n $p_rem && $p_rem != origin ]]; then
+        # origin e $p_rem puntano entrambi al target (es. dopo un 'submodule
+        # sync' che ha risolto gli URL relativi rispetto al target): origin va
+        # ripuntato al proprietario di origin, ma solo su richiesta esplicita.
+        origin_to_target=true
+        problems+=("origin punta a $OWNER (target), come $p_rem")
+        if ! $FORCE_ORIGIN; then
+            fix_hint=" --force-origin"
+        elif [[ -n $o_rem ]]; then
+            plan+=("remove origin" "rename $o_rem origin")
+        else
+            new_origin_url=$(origin_url_for "${r_url[origin]}")
+            plan+=("seturl origin $new_origin_url")
+        fi
+    elif [[ $p_rem == origin ]]; then
+        problems+=("origin punta a $OWNER (target)")
+        if [[ -n ${r_url[$TARGET_REMOTE]:-} ]]; then
             plan+=("remove origin")
         else
-            plan+=("rename origin $REMOTE_NAME")
+            plan+=("rename origin $TARGET_REMOTE")
         fi
-    elif [[ -n $p_rem && $p_rem != "$REMOTE_NAME" && -z ${r_url[$REMOTE_NAME]:-} ]]; then
-        problems+=("personal si chiama '$p_rem' invece di $REMOTE_NAME")
-        plan+=("rename $p_rem $REMOTE_NAME")
+    elif [[ -n $p_rem && $p_rem != "$TARGET_REMOTE" && -z ${r_url[$TARGET_REMOTE]:-} ]]; then
+        problems+=("il target si chiama '$p_rem' invece di $TARGET_REMOTE")
+        plan+=("rename $p_rem $TARGET_REMOTE")
     fi
-    if [[ -z $o_rem ]]; then
+    if $origin_to_target; then
+        :   # già gestito sopra
+    elif [[ -z $o_rem ]]; then
         problems+=("nessun remote verso $ORIGIN_OWNER")
         if [[ -n ${r_url[origin]:-} && $p_rem != origin ]]; then
             problems+=("origin punta a ${r_owner[origin]}: non lo tocco")
@@ -3346,31 +3463,36 @@ remotes_repo() {
     fi
 
     # Nessun remote verso personal (es. clone nuovo da origin): si aggiunge
-    # $REMOTE_NAME verso lo stesso nome su personal, se lì il repo esiste.
-    local new_personal_url=""
-    if [[ -z $p_rem && -z ${r_url[$REMOTE_NAME]:-} && ( -n $o_rem || -n $new_origin_url ) ]]; then
-        new_personal_url=$(dest_url "$(repo_name_from_url "${r_url[$o_rem]:-$new_origin_url}")")
-        problems+=("nessun $REMOTE_NAME verso $OWNER")
-        plan+=("addp $REMOTE_NAME $new_personal_url")
+    # $TARGET_REMOTE verso lo stesso nome su personal, se lì il repo esiste.
+    local new_target_url=""
+    if [[ -z $p_rem && -z ${r_url[$TARGET_REMOTE]:-} && ( -n $o_rem || -n $new_origin_url ) ]]; then
+        new_target_url=$(dest_url "$(repo_name_from_url "${r_url[$o_rem]:-$new_origin_url}")")
+        problems+=("nessun $TARGET_REMOTE verso $OWNER")
+        plan+=("addp $TARGET_REMOTE $new_target_url")
     fi
 
     if (( ${#problems[@]} == 0 )); then
         printf '    %s✔ coerente%s\n' "$C_GREEN" "$C_NC"
-        record "$COMMAND" "$kind" "$name" "$rel" OK "origin → $ORIGIN_OWNER${p_rem:+ · $REMOTE_NAME → $OWNER}"
+        record remotes "$kind" "$name" "$rel" OK "origin → $ORIGIN_OWNER${p_rem:+ · $TARGET_REMOTE → $OWNER}"
         return
     fi
     local pr
     for pr in "${problems[@]}"; do printf '    %s⚠ %s%s\n' "$C_YELLOW" "$pr" "$C_NC"; done
-    if [[ $COMMAND == remotes ]]; then
-        if (( ${#plan[@]} > 0 )); then
-            printf '    %s→ %s repos fix-remotes (o fix-remotes in questo repo) lo sistema%s\n' "$C_DIM" "$SCRIPT_NAME" "$C_NC"
+    if [[ $REMOTES_ACTION == check ]]; then
+        if (( ${#plan[@]} > 0 )) || [[ -n $fix_hint ]]; then
+            printf '    %s→ %s remotes fix%s lo sistema (o repos remotes fix)%s\n' "$C_DIM" "$SCRIPT_NAME" "$fix_hint" "$C_NC"
         fi
         record remotes "$kind" "$name" "$rel" DIFF "$(words "${problems[@]}")"
         return
     fi
     if (( ${#plan[@]} == 0 )); then
-        log_error "FAIL: da sistemare a mano ($(words "${problems[@]}"))"
-        record fix-remotes "$kind" "$name" "$rel" FAIL "da sistemare a mano"
+        if [[ -n $fix_hint ]]; then
+            log_error "FAIL: $(words "${problems[@]}") · per ripuntare origin: $SCRIPT_NAME remotes fix$fix_hint"
+            record remotes "$kind" "$name" "$rel" FAIL "origin punta al target: usa remotes fix$fix_hint"
+        else
+            log_error "FAIL: da sistemare a mano ($(words "${problems[@]}"))"
+            record remotes "$kind" "$name" "$rel" FAIL "da sistemare a mano"
+        fi
         return
     fi
     # fix-remotes: verifica che il nuovo origin esista, poi applica il piano
@@ -3380,21 +3502,21 @@ remotes_repo() {
         if ! out=$(GIT_TERMINAL_PROMPT=0 git ls-remote --heads "$new_origin_url" 2>&1); then
             log_error "FAIL: $new_origin_url non raggiungibile: $(remote_error "$out")"
             log_info "  → se il repo su $ORIGIN_OWNER ha un altro nome: git -C $path remote add origin <URL>"
-            record fix-remotes "$kind" "$name" "$rel" FAIL "origin non trovato: $new_origin_url"
+            record remotes "$kind" "$name" "$rel" FAIL "origin non trovato: $new_origin_url"
             return
         fi
     fi
     # Personal: si aggiunge solo se il repo esiste già lì (altrimenti lo crea mirror)
     local step a1 a2 a3
-    if [[ -n $new_personal_url ]]; then
-        use_account remote-personal
-        if ! GIT_TERMINAL_PROMPT=0 git ls-remote --heads "$new_personal_url" >/dev/null 2>&1; then
-            log_info "$new_personal_url non esiste (o non è accessibile): il remote $REMOTE_NAME lo aggiungerà mirror."
+    if [[ -n $new_target_url ]]; then
+        use_account target
+        if ! GIT_TERMINAL_PROMPT=0 git ls-remote --heads "$new_target_url" >/dev/null 2>&1; then
+            log_info "$new_target_url non esiste (o non è accessibile): il remote $TARGET_REMOTE lo aggiungerà mirror."
             local -a kept=()
             for step in "${plan[@]}"; do [[ $step == addp\ * ]] || kept+=("$step"); done
             plan=("${kept[@]}")
             if (( ${#plan[@]} == 0 )); then
-                record fix-remotes "$kind" "$name" "$rel" OK "niente da cambiare ($REMOTE_NAME: repo non ancora su $OWNER, lo crea mirror)"
+                record remotes "$kind" "$name" "$rel" OK "niente da cambiare ($TARGET_REMOTE: repo non ancora su $OWNER, lo crea mirror)"
                 return
             fi
         fi
@@ -3402,21 +3524,23 @@ remotes_repo() {
     for step in "${plan[@]}"; do
         IFS=' ' read -r a1 a2 a3 <<<"$step"
         case $a1 in
-            remove) log_action "Rimuovo il remote '$a2' (personal è già $REMOTE_NAME)"
-                    run git -C "$path" remote remove "$a2" || { record fix-remotes "$kind" "$name" "$rel" FAIL "remote remove $a2 fallito"; return; } ;;
+            remove) log_action "Rimuovo il remote '$a2' (il target è già $TARGET_REMOTE)"
+                    run git -C "$path" remote remove "$a2" || { record remotes "$kind" "$name" "$rel" FAIL "remote remove $a2 fallito"; return; } ;;
             rename) log_action "Rinomino il remote '$a2' in '$a3'"
-                    run git -C "$path" remote rename "$a2" "$a3" || { record fix-remotes "$kind" "$name" "$rel" FAIL "remote rename $a2 fallito"; return; } ;;
+                    run git -C "$path" remote rename "$a2" "$a3" || { record remotes "$kind" "$name" "$rel" FAIL "remote rename $a2 fallito"; return; } ;;
+            seturl) log_action "Ripunto origin → $a3"
+                    run git -C "$path" remote set-url origin "$a3" || { record remotes "$kind" "$name" "$rel" FAIL "remote set-url origin fallito"; return; } ;;
             add)    log_action "Aggiungo origin → $a3"
-                    run git -C "$path" remote add origin "$a3" || { record fix-remotes "$kind" "$name" "$rel" FAIL "remote add origin fallito"; return; } ;;
+                    run git -C "$path" remote add origin "$a3" || { record remotes "$kind" "$name" "$rel" FAIL "remote add origin fallito"; return; } ;;
             addp)   log_action "Aggiungo $a2 → $a3"
-                    run git -C "$path" remote add "$a2" "$a3" || { record fix-remotes "$kind" "$name" "$rel" FAIL "remote add $a2 fallito"; return; } ;;
+                    run git -C "$path" remote add "$a2" "$a3" || { record remotes "$kind" "$name" "$rel" FAIL "remote add $a2 fallito"; return; } ;;
         esac
     done
     # Origin scaricato e upstream dei branch locali verso origin/<branch> dove esiste
     use_account origin
     log_action "Fetch da origin e upstream dei branch locali su origin/<branch>"
     run git -C "$path" fetch origin --prune --no-recurse-submodules --quiet \
-        || { record fix-remotes "$kind" "$name" "$rel" FAIL "fetch da origin fallito"; return; }
+        || { record remotes "$kind" "$name" "$rel" FAIL "fetch da origin fallito"; return; }
     if ! $DRY_RUN; then
         local b up n_up=0
         while IFS=$'\t' read -r b up; do
@@ -3425,24 +3549,24 @@ remotes_repo() {
             run git -C "$path" branch --quiet --set-upstream-to="origin/$b" "$b" && n_up=$((n_up + 1))
         done < <(git -C "$path" for-each-ref --format='%(refname:short)%09%(upstream)' refs/heads/)
         log_ok "Remote sistemati · upstream ripuntati: $n_up"
-        record fix-remotes "$kind" "$name" "$rel" OK "$(words "${plan[@]}") · upstream su origin: $n_up"
+        record remotes "$kind" "$name" "$rel" OK "$(words "${plan[@]}") · upstream su origin: $n_up"
     else
-        record fix-remotes "$kind" "$name" "$rel" OK "simulato · $(words "${plan[@]}")"
+        record remotes "$kind" "$name" "$rel" OK "simulato · $(words "${plan[@]}")"
     fi
 }
 
-# report_extra ETICHETTA — report di un sottomodulo presente solo su altri branch
-report_extra() {
+# status_extra ETICHETTA — report di un sottomodulo presente solo su altri branch
+status_extra() {
     local label=$1 dir=${EXTRA_ABS[$1]} name
     name=$(extra_name "$label")
     log_repo "$name" "$label"
     if [[ ! -d $dir ]]; then
         printf '  copia locale non ancora creata: sync la scarica da %s\n' "${EXTRA_URL[$label]}"
-        record report sub "$name" "$label" DIFF "copia locale da creare con sync"
+        record status sub "$name" "$label" DIFF "copia locale da creare con sync"
         return 1
     fi
     printf '  %sCopia locale%s (solo ref, nessun checkout): %s\n' "$C_DIM" "$C_NC" "$dir"
-    report_repo "$dir" "$label" "$name"
+    status_repo "$dir" "$label" "$name"
 }
 
 # =============================================================================
@@ -3522,7 +3646,7 @@ um_preflight() {
         fi
     fi
 
-    log_kv "Remote:" "$REMOTE_NAME"
+    log_kv "Remote:" "$TARGET_REMOTE"
     log_kv "Owner atteso:" "${OWNER:-(non verificato: --local-only)}"
 }
 
@@ -3561,8 +3685,8 @@ um_build_plan() {
     # Seconda passata: remote di destinazione.
     for rel in "${UM_PATHS[@]}"; do
         abs=$(abs_path "$rel")
-        if ! url=$(git -C "$abs" remote get-url "$REMOTE_NAME" 2>/dev/null); then
-            log_debug "$rel: nessun remote '$REMOTE_NAME'."
+        if ! url=$(git -C "$abs" remote get-url "$TARGET_REMOTE" 2>/dev/null); then
+            log_debug "$rel: nessun remote '$TARGET_REMOTE'."
             UM_SKIPPED+=("$rel")
             continue
         fi
@@ -3570,7 +3694,7 @@ um_build_plan() {
 
         if ! $LOCAL_ONLY; then
             if [[ ${slug%%/*} != "$OWNER" ]]; then
-                log_error "$rel: $REMOTE_NAME punta a '$slug', owner diverso da '$OWNER': non lo elimino."
+                log_error "$rel: $TARGET_REMOTE punta a '$slug', owner diverso da '$OWNER': non lo elimino."
                 record unmirror "$(um_kind "$rel")" "$slug" "$rel" FAIL "owner diverso da '$OWNER' (usa --owner o --local-only)"
                 continue
             fi
@@ -3598,16 +3722,16 @@ um_print_plan() {
     log_step "Piano"
     local slug where
     if (( ${#UM_SLUG_ORDER[@]} == 0 )); then
-        log_info "Nessun remote '$REMOTE_NAME' da rimuovere: niente da fare."
+        log_info "Nessun remote '$TARGET_REMOTE' da rimuovere: niente da fare."
         return 0
     fi
     for slug in "${UM_SLUG_ORDER[@]}"; do
         where=${UM_SLUG_PATHS[$slug]//$'\n'/, }
         where=${where/#./root}
         if $LOCAL_ONLY; then
-            printf '  %s- rimuovi%s  remote %s → %s  (%s)\n' "$C_YELLOW" "$C_NC" "$REMOTE_NAME" "$slug" "$where"
+            printf '  %s- rimuovi%s  remote %s → %s  (%s)\n' "$C_YELLOW" "$C_NC" "$TARGET_REMOTE" "$slug" "$where"
         else
-            printf '  %s✘ ELIMINA%s  github.com/%s  + remote %s  (%s)\n' "$C_RED$C_BOLD" "$C_NC" "$slug" "$REMOTE_NAME" "$where"
+            printf '  %s✘ ELIMINA%s  github.com/%s  + remote %s  (%s)\n' "$C_RED$C_BOLD" "$C_NC" "$slug" "$TARGET_REMOTE" "$where"
         fi
     done
     printf '\n  Non verranno toccati: %s, .git/modules, copie locali in .git/mirror-all, working tree.\n' "$ORIGIN_NAME"
@@ -3665,8 +3789,8 @@ um_execute_plan() {
 
         # 2. Remote locale in ogni path che punta a questo repo.
         for rel in "${rels[@]}"; do
-            log_action "Rimozione remote $REMOTE_NAME da $(if [[ $rel == . ]]; then echo root; else echo "$rel"; fi)"
-            if run git -C "$(abs_path "$rel")" remote remove "$REMOTE_NAME"; then
+            log_action "Rimozione remote $TARGET_REMOTE da $(if [[ $rel == . ]]; then echo root; else echo "$rel"; fi)"
+            if run git -C "$(abs_path "$rel")" remote remove "$TARGET_REMOTE"; then
                 record unmirror "$(um_kind "$rel")" "$slug" "$rel" OK "$deleted_msg"
             else
                 record unmirror "$(um_kind "$rel")" "$slug" "$rel" FAIL "git remote remove fallito"
@@ -3675,8 +3799,8 @@ um_execute_plan() {
     done
 }
 
-phase_unmirror() {
-    use_account remote-personal
+cmd_unmirror() {
+    use_account target
     um_preflight
     um_build_plan
     um_print_plan
@@ -3686,7 +3810,7 @@ phase_unmirror() {
     fi
     local rel
     for rel in "${UM_SKIPPED[@]}"; do
-        record unmirror "$(um_kind "$rel")" "-" "$rel" SKIP "nessun remote '$REMOTE_NAME'"
+        record unmirror "$(um_kind "$rel")" "-" "$rel" SKIP "nessun remote '$TARGET_REMOTE'"
     done
 }
 
@@ -3703,19 +3827,14 @@ sha256_of() {
     fi
 }
 
-# self_update — scarica la release (ultima o --tag) di $UPDATE_REPO, verifica
-# l'archivio con SHA256SUMS.txt e sostituisce mirror-all (e unmirror.sh, se la
-# release lo contiene: versioni < 1.2.0) nella
-# cartella di questo script. La sostituzione è atomica (copia su file temporaneo
-# + mv), quindi anche lo script in esecuzione viene rimpiazzato in sicurezza.
 # regex_escape TESTO — TESTO letterale per il value-pattern di git config
 regex_escape() {
     printf '%s' "$1" | sed 's/[][\\.*^$+?(){}|]/\\&/g'
 }
 
-# manage_excludes — comando 'exclude': gestisce 'git config mirror-all.exclude'
+# cmd_exclude — comando 'exclude': gestisce 'git config mirror-all.exclude'
 # del repository root (o globale con --global). Le scritture passano da 'run'.
-manage_excludes() {
+cmd_exclude() {
     local action=${SUB_ARGS[0]:-list} where pat e found
     local -a globs=("${SUB_ARGS[@]:1}") cfg=(git) current=()
     if $EXCL_GLOBAL; then
@@ -3803,7 +3922,7 @@ project_dir() {
     (cd "$REPO_DIR" 2>/dev/null && pwd -P) || die "Cartella non trovata: $REPO_DIR"
 }
 
-# project_mode — vero solo con 'repos sync|mirror|all|report'.
+# project_mode — vero solo con 'repos sync|mirror|all|status|...'.
 project_mode() { $ALL_REPOS; }
 
 # read_repos FILE — righe della lista (senza vuote e commenti) in REPOS_LIST.
@@ -3814,11 +3933,17 @@ read_repos() {
     [[ -f $1 ]] || return 0
     while IFS= read -r line || [[ -n $line ]]; do
         line=${line%$'\r'}
-        # Proprietari dei due lati: "#@origin OWNER [UTENTE]", "#@personal OWNER [UTENTE]"
-        if [[ $line == '#@origin '* || $line == '#@personal '* ]]; then
+        # Owner e account dei due lati: "#@origin OWNER [GH_USER]", "#@target OWNER [GH_USER]"
+        # (OWNER "-" = non dichiarato, solo l'account)
+        if [[ $line == '#@origin '* || $line == '#@target '* ]]; then
             local kind o u
             IFS=' ' read -r kind o u <<<"$line"
-            if [[ $kind == '#@origin' ]]; then LIST_O_OWNER=$o LIST_O_USER=$u; else LIST_P_OWNER=$o LIST_P_USER=$u; fi
+            [[ $o != - ]] || o=""
+            if [[ $kind == '#@origin' ]]; then LIST_O_OWNER=$o LIST_O_USER=$u; else LIST_T_OWNER=$o LIST_T_USER=$u; fi
+            continue
+        fi
+        if [[ $line == '#@personal '* ]]; then
+            log_warn "$1: '#@personal' di una versione precedente ignorata: usa '$SCRIPT_NAME repos config target OWNER [GH_USER]'."
             continue
         fi
         [[ -z $line || $line == \#* ]] && continue
@@ -3892,8 +4017,8 @@ write_repos() {
     local file=$1; shift
     {
         printf '# Repository pilotati da mirror-all (uno per riga, relativi a questa cartella)\n'
-        [[ -z $LIST_O_OWNER ]] || printf '#@origin %s%s\n' "$LIST_O_OWNER" "${LIST_O_USER:+ $LIST_O_USER}"
-        [[ -z $LIST_P_OWNER ]] || printf '#@personal %s%s\n' "$LIST_P_OWNER" "${LIST_P_USER:+ $LIST_P_USER}"
+        [[ -z $LIST_O_OWNER$LIST_O_USER ]] || printf '#@origin %s%s\n' "${LIST_O_OWNER:--}" "${LIST_O_USER:+ $LIST_O_USER}"
+        [[ -z $LIST_T_OWNER$LIST_T_USER ]] || printf '#@target %s%s\n' "${LIST_T_OWNER:--}" "${LIST_T_USER:+ $LIST_T_USER}"
         (( $# == 0 )) || printf '%s\n' "$@"
     } >"$file"
 }
@@ -3905,8 +4030,8 @@ require_not_repo() {
     die "'$1' è dentro il repository git $top: la lista dei repository va nella cartella sopra i repo, che non deve essere un repository (lì usa '$SCRIPT_NAME ${COMMAND/repos/sync}' senza 'repos')."
 }
 
-# manage_repos — comando 'repos': gestisce la lista nella cartella sopra i repo.
-manage_repos() {
+# cmd_repos — comando 'repos': gestisce la lista nella cartella sopra i repo.
+cmd_repos() {
     local action=${SUB_ARGS[0]:-list} base file e d entry found changed=false
     local -a args=("${SUB_ARGS[@]:1}") new=()
     base=$(project_dir)
@@ -3915,32 +4040,42 @@ manage_repos() {
     new=("${REPOS_LIST[@]}")
 
     case $action in
-        owner)
+        config)
             if (( ${#args[@]} == 0 )); then
-                printf '%sProprietari dei due lati%s (%s):\n' "$C_BOLD" "$C_NC" "$file"
-                printf '  origin    %s\n' "${LIST_O_OWNER:-(non dichiarato)}${LIST_O_USER:+ · account gh: $LIST_O_USER}"
-                printf '  personal  %s\n' "${LIST_P_OWNER:-(non dichiarato)}${LIST_P_USER:+ · account gh: $LIST_P_USER}"
+                [[ -z $CFG_USER && -z $CFG_UNSET ]] || die "Indica il lato: $SCRIPT_NAME repos config origin|target ..."
+                printf '%sOwner e account gh dei due lati%s (%s):\n' "$C_BOLD" "$C_NC" "$file"
+                printf '  origin  owner: %-20s account gh: %s\n' "${LIST_O_OWNER:-(non dichiarato)}" "${LIST_O_USER:-(da config)}"
+                printf '  target  owner: %-20s account gh: %s\n' "${LIST_T_OWNER:-(non dichiarato)}" "${LIST_T_USER:-(da config)}"
                 return 0
             fi
-            local side=${args[0]} o=${args[1]:-} u=${args[2]:-}
-            (( ${#args[@]} <= 3 )) || die "Troppi argomenti: $SCRIPT_NAME repos owner origin|personal OWNER [UTENTE_GH]."
-            [[ -n $o ]] || die "Manca il proprietario: $SCRIPT_NAME repos owner $side OWNER [UTENTE_GH]."
+            local side o=${args[1]:-} u=${args[2]:-}
+            side=$(side_name "${args[0]}")
+            (( ${#args[@]} <= 3 )) || die "Troppi argomenti: $SCRIPT_NAME repos config origin|target OWNER [GH_USER]."
             require_not_repo "$base"
-            case $side in
-                origin|remote) LIST_O_OWNER=$o LIST_O_USER=$u ;;
-                personal|remote-personal|"$REMOTE_NAME") LIST_P_OWNER=$o LIST_P_USER=$u ;;
-                *) die "Lato sconosciuto: '$side' (origin oppure personal)." ;;
-            esac
-            [[ -z $LIST_O_OWNER || ${LIST_O_OWNER,,} != "${LIST_P_OWNER,,}" ]] || die "origin e personal non possono avere lo stesso proprietario ($o)."
+            local cur_o cur_u
+            if [[ $side == origin ]]; then cur_o=$LIST_O_OWNER cur_u=$LIST_O_USER; else cur_o=$LIST_T_OWNER cur_u=$LIST_T_USER; fi
+            if [[ -n $CFG_UNSET ]]; then
+                [[ -z $o && -z $CFG_USER ]] || die "--unset non accetta altri argomenti: $SCRIPT_NAME repos config $side --unset [owner|user]."
+                [[ $CFG_UNSET == user ]] || cur_o=""
+                [[ $CFG_UNSET == owner ]] || cur_u=""
+            else
+                [[ -z $u || -z $CFG_USER ]] || die "Indica l'account gh una volta sola (GH_USER oppure --user)."
+                u=${u:-$CFG_USER}
+                [[ -n $o || -n $u ]] || die "Manca l'owner: $SCRIPT_NAME repos config $side OWNER [GH_USER] (oppure --user GH_USER)."
+                [[ -z $o ]] || cur_o=$o
+                [[ -z $u ]] || cur_u=$u
+            fi
+            if [[ $side == origin ]]; then LIST_O_OWNER=$cur_o LIST_O_USER=$cur_u; else LIST_T_OWNER=$cur_o LIST_T_USER=$cur_u; fi
+            [[ -z $LIST_O_OWNER || ${LIST_O_OWNER,,} != "${LIST_T_OWNER,,}" ]] || die "origin e target non possono avere lo stesso owner ($LIST_O_OWNER)."
             run write_repos "$file" "${new[@]}" || die "Impossibile scrivere $file."
-            log_ok "$side: proprietario $o${u:+ · account gh $u}"
+            log_ok "$side: owner ${cur_o:-(non dichiarato)} · account gh ${cur_u:-(da config)}"
             return 0
             ;;
         list)
             (( ${#args[@]} == 0 )) || die "'repos list' non accetta argomenti."
-            if [[ -n $LIST_O_OWNER || -n $LIST_P_OWNER ]]; then
-                printf '%sProprietari:%s origin = %s · personal = %s\n' "$C_BOLD" "$C_NC" \
-                    "${LIST_O_OWNER:-?}${LIST_O_USER:+ (gh: $LIST_O_USER)}" "${LIST_P_OWNER:-?}${LIST_P_USER:+ (gh: $LIST_P_USER)}"
+            if [[ -n $LIST_O_OWNER || -n $LIST_T_OWNER ]]; then
+                printf '%sProprietari:%s origin = %s · target = %s\n' "$C_BOLD" "$C_NC" \
+                    "${LIST_O_OWNER:-?}${LIST_O_USER:+ (gh: $LIST_O_USER)}" "${LIST_T_OWNER:-?}${LIST_T_USER:+ (gh: $LIST_T_USER)}"
             fi
             printf '%sRepository pilotati%s (%s):\n' "$C_BOLD" "$C_NC" "$file"
             if (( ${#REPOS_LIST[@]} == 0 )); then
@@ -4065,7 +4200,7 @@ run_project() {
     for (( i = 0; i < ${#ORIG_ARGS[@]}; i++ )); do
         case ${ORIG_ARGS[$i]} in
             -C|--repo) i=$((i + 1)) ;;
-            repos|sync|mirror|all|report|compare|push|remotes|fix-remotes) [[ $i -eq 0 || ${ORIG_ARGS[$((i - 1))]} == repos || ${ORIG_ARGS[$((i - 1))]} == -* ]] || args+=("${ORIG_ARGS[$i]}") ;;
+            repos|sync|mirror|all|status|compare|push|remotes) [[ $i -eq 0 || ${ORIG_ARGS[$((i - 1))]} == repos || ${ORIG_ARGS[$((i - 1))]} == -* ]] || args+=("${ORIG_ARGS[$i]}") ;;
             -o|--owner|-r|--remote|--origin|--origin-owner|--name|--visibility|--sub-prefix|--url-template|--map|--exclude|--tag)
                 args+=("${ORIG_ARGS[$i]}")
                 (( i + 1 < ${#ORIG_ARGS[@]} )) && args+=("${ORIG_ARGS[$((i + 1))]}")
@@ -4074,18 +4209,18 @@ run_project() {
         esac
     done
 
-    # Proprietari e account dichiarati nella lista (repos owner), se non passati a mano
+    # Proprietari e account dichiarati nella lista (repos config), se non passati a mano
     [[ -n $LIST_O_OWNER && -z $ORIGIN_OWNER ]] && args+=(--origin-owner "$LIST_O_OWNER")
-    [[ -n $LIST_P_OWNER && -z $OWNER ]] && args+=(--owner "$LIST_P_OWNER")
+    [[ -n $LIST_T_OWNER && -z $OWNER ]] && args+=(--owner "$LIST_T_OWNER")
     [[ -z $LIST_O_USER ]] || export MIRROR_ALL_USER_ORIGIN=$LIST_O_USER
-    [[ -z $LIST_P_USER ]] || export MIRROR_ALL_USER_PERSONAL=$LIST_P_USER
+    [[ -z $LIST_T_USER ]] || export MIRROR_ALL_USER_TARGET=$LIST_T_USER
 
     local cmd=$COMMAND
     [[ $cmd == all ]] && cmd="sync + mirror"
     printf '%s▶ Progetto %s · %s%s · %d repository · %s %s%s\n' "$C_BOLD" "$base" "$cmd" \
         "$($DRY_RUN && echo ' · dry-run')" "${#REPOS_ABS[@]}" "$SCRIPT_NAME" "$VERSION" "$C_NC"
-    if [[ -n $LIST_O_OWNER || -n $LIST_P_OWNER ]]; then
-        log_kv "Proprietari:" "origin = ${LIST_O_OWNER:-?}${LIST_O_USER:+ (gh: $LIST_O_USER)} · personal = ${LIST_P_OWNER:-?}${LIST_P_USER:+ (gh: $LIST_P_USER)}"
+    if [[ -n $LIST_O_OWNER || -n $LIST_T_OWNER ]]; then
+        log_kv "Proprietari:" "origin = ${LIST_O_OWNER:-?}${LIST_O_USER:+ (gh: $LIST_O_USER)} · target = ${LIST_T_OWNER:-?}${LIST_T_USER:+ (gh: $LIST_T_USER)}"
     fi
 
     result=$(mktemp)
@@ -4135,13 +4270,17 @@ run_project() {
         fi
     done
     printf '\n%d repository: %s%d OK%s, ' "${#names[@]}" "$C_GREEN" "$n_ok" "$C_NC"
-    [[ $COMMAND == report || $COMMAND == compare || $COMMAND == remotes ]] && printf '%s%d DIFF%s, ' "$C_YELLOW" "$n_diff" "$C_NC"
+    [[ $COMMAND == status || $COMMAND == compare || $COMMAND == remotes ]] && printf '%s%d DIFF%s, ' "$C_YELLOW" "$n_diff" "$C_NC"
     printf '%s%d FAIL%s\n' "$C_RED" "$n_fail" "$C_NC"
     (( n_fail == 0 )) || exit 1
 }
 
+# cmd_update — scarica la release (ultima o --tag) di $UPDATE_REPO, verifica
+# l'archivio con SHA256SUMS.txt e sostituisce il file reale dello script
+# (risolti i symlink, es. 'mall'). La sostituzione è atomica (copia su file
+# temporaneo + mv), quindi anche lo script in esecuzione viene rimpiazzato.
 # Non tocca repository git: non serve essere dentro un working tree.
-self_update() {
+cmd_update() {
     printf '%s▶ %s · update%s · versione installata %s%s\n' "$C_BOLD" "$SCRIPT_NAME" \
         "$($DRY_RUN && echo ' · dry-run')" "$VERSION" "$C_NC"
     log_kv "Release da:" "$UPDATE_REPO (${UPDATE_TAG:-ultima release})"
@@ -4149,8 +4288,9 @@ self_update() {
     command -v gh >/dev/null 2>&1 || die "'gh' non trovato nel PATH: serve per scaricare le release di $UPDATE_REPO."
     gh auth status >/dev/null 2>&1 || die "gh non autenticato: esegui 'gh auth login' con un account che vede $UPDATE_REPO."
 
-    local dir tmp
-    dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+    local self dir tmp
+    self=$(resolve_self) || die "Impossibile risolvere il path dello script (${BASH_SOURCE[0]})."
+    dir=${self%/*}
     [[ -w $dir ]] || die "Cartella non scrivibile: $dir"
     tmp=$(mktemp -d)
 
@@ -4183,16 +4323,12 @@ self_update() {
 
     mkdir -p "$tmp/x"
     tar -xzf "$archive" -C "$tmp/x"
-    local pkg new_version f
+    local pkg new_version
     pkg=$(find "$tmp/x" -mindepth 1 -maxdepth 1 -type d | head -n1)
     if [[ ! -f $pkg/mirror-all ]]; then
         rm -rf "$tmp"
         die "L'archivio non contiene mirror-all."
     fi
-    # Dalla 1.2.0 unmirror è un comando di mirror-all: le release precedenti
-    # contengono anche unmirror.sh, che in quel caso viene installato.
-    local -a files=(mirror-all)
-    [[ -f $pkg/unmirror.sh ]] && files+=(unmirror.sh)
     new_version=$(bash "$pkg/mirror-all" --version | awk '{print $2}')
 
     if [[ $new_version == "$VERSION" ]]; then
@@ -4200,30 +4336,40 @@ self_update() {
         rm -rf "$tmp"
         return 0
     fi
-    log_info "Versione installata: $VERSION → nuova: $new_version (cartella: $dir)"
+    log_info "Versione installata: $VERSION → nuova: $new_version ($self)"
 
-    for f in "${files[@]}"; do
-        log_action "Aggiorno $f"
-        if ! { run cp "$pkg/$f" "$dir/.$f.new" \
-               && run chmod 755 "$dir/.$f.new" \
-               && run mv -f "$dir/.$f.new" "$dir/$f"; }; then
-            rm -rf "$tmp" "$dir/.$f.new"
-            die "Aggiornamento di $f fallito."
-        fi
-    done
-    # Il vecchio unmirror.sh (sostituito dal comando 'unmirror') viene rimosso,
-    # ma solo se è davvero il nostro script.
-    if [[ ! -f $pkg/unmirror.sh && -f $dir/unmirror.sh ]] \
-            && grep -q '^# unmirror.sh — Reset dell' "$dir/unmirror.sh"; then
-        log_action "Rimuovo unmirror.sh: ora è il comando '$SCRIPT_NAME unmirror'"
-        run rm -f "$dir/unmirror.sh" || log_warn "Impossibile rimuovere $dir/unmirror.sh."
+    # Sostituzione atomica del file reale (anche se lanciato da un symlink
+    # come 'mall', che resta com'è): copia nella stessa cartella + mv.
+    local staged="$dir/.${self##*/}.new"
+    log_action "Aggiorno $self"
+    if ! { run cp "$pkg/mirror-all" "$staged" \
+           && run chmod 755 "$staged" \
+           && run mv -f "$staged" "$self"; }; then
+        rm -rf "$tmp" "$staged"
+        die "Aggiornamento di $self fallito."
     fi
     rm -rf "$tmp"
     if $DRY_RUN; then
         log_ok "Dry-run: verrebbe installata la versione $new_version."
     else
-        log_ok "Aggiornato alla versione $new_version: $(words "${files[@]}")."
+        log_ok "Aggiornato alla versione $new_version: $self"
     fi
+}
+
+# resolve_self — path assoluto del file reale dello script, seguendo i symlink
+# (anche relativi e a catena) senza 'readlink -f', che su macOS può mancare.
+resolve_self() {
+    local path=${BASH_SOURCE[0]} dir link n=0
+    [[ $path == */* ]] || path=$(command -v -- "$path") || return 1
+    while [[ -L $path ]]; do
+        (( n++ < 40 )) || return 1   # ciclo di symlink
+        dir=$(cd -P "$(dirname "$path")" && pwd) || return 1
+        link=$(readlink "$path") || return 1
+        [[ $link == /* ]] || link="$dir/$link"
+        path=$link
+    done
+    dir=$(cd -P "$(dirname "$path")" && pwd) || return 1
+    printf '%s/%s\n' "$dir" "${path##*/}"
 }
 
 # =============================================================================
@@ -4232,74 +4378,48 @@ self_update() {
 main() {
     ORIG_ARGS=("$@")
     parse_args "$@"
-    if [[ $COMMAND == repos ]]; then
-        manage_repos
-        return 0
-    fi
+    warn_legacy_config
+    case $COMMAND in
+        repos)   cmd_repos; return 0 ;;
+    esac
     if project_mode; then
         run_project
         return 0
     fi
-    if [[ $COMMAND == setuser ]]; then
-        manage_users
-        return 0
-    fi
-    if [[ $COMMAND == owner ]]; then
-        manage_owners
-        return 0
-    fi
-    # Proprietari globali (comando owner), se non dati dalla lista o a mano
+    case $COMMAND in
+        config)  cmd_config; return 0 ;;
+        update)  cmd_update; return 0 ;;
+    esac
+    # Owner globali (config), se non dati dalla lista o a mano
     [[ -n $ORIGIN_OWNER ]] || ORIGIN_OWNER=$(git config --global --get mirror-all.owner.origin 2>/dev/null || true)
-    [[ -n $OWNER ]] || OWNER=$(git config --global --get mirror-all.owner.personal 2>/dev/null || true)
-    if [[ $COMMAND == exclude ]]; then
-        manage_excludes
-        return 0
-    fi
-    if [[ $COMMAND == update ]]; then
-        self_update
-        return 0
-    fi
-    if [[ $COMMAND == unmirror ]]; then
-        phase_unmirror
-        print_summary || exit 1
-        return 0
-    fi
-    if [[ $COMMAND == remotes || $COMMAND == fix-remotes ]]; then
-        phase_remotes
-        print_summary || exit 1
-        return 0
-    fi
-    if [[ $COMMAND == compare || $COMMAND == push ]]; then
-        preflight
-        if [[ $COMMAND == compare ]]; then phase_compare; else phase_push; fi
-        print_summary || exit 1
-        return 0
-    fi
-    if [[ $COMMAND == report ]]; then
-        preflight
-        phase_report
-        print_summary || exit 1
-        return 0
-    fi
-    preflight
-    exclude_own_script
-    check_clean
-
-    if [[ $COMMAND == sync || $COMMAND == all ]]; then
-        phase_sync
-    fi
-
-    # In sequenza (sync + mirror) non si pusha un locale allineato a metà.
-    if [[ $COMMAND == all ]] && phase_has_fail sync; then
-        log_error "Step sync con errori: mirror non eseguito. Correggi e rilancia."
-    elif [[ $COMMAND == mirror || $COMMAND == all ]]; then
-        phase_mirror
-    fi
-
+    [[ -n $OWNER ]] || OWNER=$(git config --global --get mirror-all.owner.target 2>/dev/null || true)
+    case $COMMAND in
+        exclude)
+            cmd_exclude
+            return 0 ;;
+        unmirror)
+            cmd_unmirror ;;
+        remotes)
+            cmd_remotes ;;
+        compare|push|status)
+            preflight
+            "cmd_$COMMAND" ;;
+        *)
+            preflight
+            exclude_own_script
+            check_clean
+            if [[ $COMMAND == sync || $COMMAND == all ]]; then
+                cmd_sync
+            fi
+            # In sequenza (sync + mirror) non si pusha un locale allineato a metà.
+            if [[ $COMMAND == all ]] && phase_has_fail sync; then
+                log_error "Step sync con errori: mirror non eseguito. Correggi e rilancia."
+            elif [[ $COMMAND == mirror || $COMMAND == all ]]; then
+                cmd_mirror
+            fi ;;
+    esac
     # Exit code != 0 se almeno un repository è in FAIL
-    if ! print_summary; then
-        exit 1
-    fi
+    print_summary || exit 1
 }
 
 main "$@"

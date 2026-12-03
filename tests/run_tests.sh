@@ -222,13 +222,16 @@ test_help_and_version() {
     OUT=$("$MIRROR" --version 2>&1); RC=$?
     assert_rc 0 "$RC" "mirror-all --version"
     assert_eq "mirror-all dev" "$OUT" "versione di sviluppo"
-    assert_true "un solo script: unmirror.sh non esiste più" test ! -e "$ROOT/unmirror.sh"
     OUT=$("$MIRROR" --help 2>&1); RC=$?
     assert_rc 0 "$RC" "--help"
-    assert_contains "$OUT" "<sync|mirror|all|unmirror|report|compare|push|update|exclude|repos|setuser|owner|remotes|fix-remotes>" "--help mostra i comandi"
+    assert_contains "$OUT" "Usage: mirror-all <command> [options]" "--help: uso"
+    local c
+    for c in sync mirror all unmirror status compare push remotes config exclude repos update; do
+        assert_contains "$OUT" "  $c " "--help mostra il comando $c"
+    done
     OUT=$(cd "$TMP_ROOT" && "$MIRROR" 2>&1); RC=$?
     assert_rc 0 "$RC" "senza parametri: exit 0"
-    assert_contains "$OUT" "Esempi:" "senza parametri: help con gli esempi"
+    assert_contains "$OUT" "Examples:" "senza parametri: help con gli esempi"
     assert_contains "$OUT" "mirror --prune --dry-run" "senza parametri: esempi dei comandi"
     assert_not_contains "$OUT" "Pre-volo" "senza parametri: nessuna operazione"
     OUT=$("$MIRROR" nome-posizionale 2>&1); RC=$?
@@ -562,7 +565,7 @@ test_external_and_exclude_options() {
     run_mirror -n --exclude '*third_party/*'
     assert_rc 0 "$RC" "stesso glob da CLI e config"
     assert_not_contains "$OUT" "(git config)" "glob già passato da CLI: non duplicato"
-    OUT=$(PATH="$T/bin:$PATH" "$MIRROR" report -C "$W" 2>&1); RC=$?
+    OUT=$(PATH="$T/bin:$PATH" "$MIRROR" status -C "$W" 2>&1); RC=$?
     assert_contains "$OUT" "--exclude *third_party/* (git config)" "report usa la config"
     git -C "$W" config --unset-all mirror-all.exclude
 
@@ -635,9 +638,9 @@ test_prune_local_and_report() {
     effimero_sha=$(git -C "$W" rev-parse effimero)
 
     # report: legge origin dal vivo, quindi vede l'upstream rimosso anche con ref locali scaduti
-    OUT=$(PATH="$T/nogh:$PATH" "$MIRROR" report -C "$W" --no-submodules 2>&1); RC=$?
+    OUT=$(PATH="$T/nogh:$PATH" "$MIRROR" status -C "$W" --no-submodules 2>&1); RC=$?
     assert_rc 0 "$RC" "report"
-    assert_contains "$(head -n1 <<<"$OUT")" "▶ src/app · report" "report: intestazione"
+    assert_contains "$(head -n1 <<<"$OUT")" "▶ src/app · status" "report: intestazione"
     assert_contains "$OUT" "effimero · origin/effimero non esiste più · 1 commit solo locali" "report: upstream rimosso con commit locali"
     assert_contains "$OUT" "ref origin/* locali non esistono più su origin" "report: ref scaduti"
     assert_contains "$OUT" "da creare 2" "report: confronto con la destinazione"
@@ -705,7 +708,7 @@ test_narrow_terminal() {
 
     run_sync >/dev/null
     run_mirror >/dev/null
-    OUT=$(COLUMNS=70 PATH="$T/nogh:$PATH" "$MIRROR" report -C "$W" 2>&1); RC=$?
+    OUT=$(COLUMNS=70 PATH="$T/nogh:$PATH" "$MIRROR" status -C "$W" 2>&1); RC=$?
     assert_rc 0 "$RC" "report, 70 colonne"
     assert_eq "" "$(long_lines 70 "$(sed -n '/Report branch/,$p' <<<"$OUT")")" "70 colonne: report entro la larghezza"
     assert_contains "$OUT" "allineati" "70 colonne: conteggi presenti"
@@ -797,11 +800,11 @@ test_branch_only_submodules() {
     assert_true "deep copiato 1:1" same_refs "$S/deep.git" "$(dest deep)"
     assert_true "esterno non copiato" test ! -e "$(dest ext)"
     assert_true "alt/rg non duplicato" test ! -e "$(dest rg)"
-    assert_eq "$(dest extra)" "$(git -C "$extra_dir" remote get-url remote-personal)" "remote di destinazione nella copia locale"
+    assert_eq "$(dest extra)" "$(git -C "$extra_dir" remote get-url target)" "remote di destinazione nella copia locale"
     assert_contains "$(git -C "$(dest app)" ls-remote --heads . 2>/dev/null)" "refs/heads/con-extra" "branch con-extra copiato"
 
     # report: include la copia locale
-    OUT=$(PATH="$T/nogh:$PATH" "$MIRROR" report -C "$W" 2>&1); RC=$?
+    OUT=$(PATH="$T/nogh:$PATH" "$MIRROR" status -C "$W" 2>&1); RC=$?
     assert_contains "$OUT" "libs/extra @con-extra" "report: sottomodulo di altri branch"
     assert_contains "$OUT" "Copia locale" "report: indica la copia locale"
 
@@ -835,8 +838,8 @@ test_source_remote() {
     done
 
     run_all -n
-    assert_rc 0 "$RC" "remote-personal presente: 'acme' resta l'unico candidato"
-    OUT=$(PATH="$T/bin:$PATH" "$MIRROR" report -C "$W" 2>&1); RC=$?
+    assert_rc 0 "$RC" "target presente: 'acme' resta l'unico candidato"
+    OUT=$(PATH="$T/bin:$PATH" "$MIRROR" status -C "$W" 2>&1); RC=$?
     assert_rc 0 "$RC" "report con 'acme'"
     assert_contains "$OUT" "Locale ↔ acme" "report sul remote 'acme'"
 
@@ -853,7 +856,7 @@ test_source_remote() {
     assert_contains "$OUT" "--origin e --remote non possono indicare lo stesso remote" "messaggio --origin/--remote"
 
     # La destinazione con un altro nome non viene mai presa come sorgente
-    git -C "$W" remote remove remote-personal
+    git -C "$W" remote remove target
     git -C "$W" remote set-url acme "$(dest app)"
     run_mirror -n
     assert_rc 1 "$RC" "sorgente sull'owner di destinazione"
@@ -963,19 +966,19 @@ test_project_repos() {
     pj repos -n mirror --visibility private
     assert_rc 0 "$RC" "repos mirror con opzioni prima e dopo"
     assert_contains "$OUT" "▶ Progetto $P · mirror · dry-run · 3 repository" "repos mirror in dry-run"
-    pj repos report
+    pj repos status
     assert_rc 0 "$RC" "repos report"
     assert_contains "$OUT" "3 repository: 3 OK, 0 DIFF, 0 FAIL" "repos report: tutto allineato"
-    pj repos compare personal origin
+    pj repos compare target origin
     assert_rc 0 "$RC" "repos compare"
     assert_contains "$OUT" "▶ Progetto $P · compare · 3 repository" "repos compare gira sulla lista"
     assert_contains "$OUT" "3 repository: 3 OK, 0 DIFF, 0 FAIL" "repos compare: riepilogo con DIFF"
     git -C "$S/w/app" commit -q --allow-empty -m "nuovo su origin"
     git -C "$S/w/app" push -q origin main
-    pj repos report
+    pj repos status
     assert_rc 0 "$RC" "repos report con differenze"
     assert_contains "$OUT" "3 repository: 2 OK, 1 DIFF, 0 FAIL" "riepilogo progetto con DIFF"
-    assert_contains "$OUT" "report root DIFF · sottomoduli" "nota con l'esito del repository"
+    assert_contains "$OUT" "status root DIFF · sottomoduli" "nota con l'esito del repository"
     OUT=$(PATH="$T/nogh:$PATH" "$MIRROR" repos sync -C "$P" -n 2>&1); RC=$?
     assert_rc 0 "$RC" "repos sync -C"
     pj repos unmirror
@@ -1016,70 +1019,113 @@ test_project_repos() {
     unset -f pj
 }
 
-# setuser: account gh per origin e destinazione, attivati con 'gh auth switch'
-# per la fase giusta e ripristinati all'uscita.
-test_setuser() {
-    setup_fixture setuser
+# config: owner e account gh dei due lati (git config --global), indipendenti;
+# gli account sono attivati con 'gh auth switch' per la fase giusta e
+# ripristinati all'uscita.
+test_config() {
+    setup_fixture config
     export STUB_ACCOUNTS="me alice"
     echo me > "$GHSTUB/active"
     su_run() { OUT=$(PATH="$T/bin:$PATH" "$MIRROR" "$@" 2>&1); RC=$?; }
 
-    su_run setuser --help
-    assert_rc 0 "$RC" "setuser --help"
-    assert_contains "$OUT" "setuser remote-personal backup-user" "help con esempi"
-    su_run setuser
-    assert_contains "$OUT" "(non impostato: account attivo)" "nessun account impostato"
+    su_run config --help
+    assert_rc 0 "$RC" "config --help"
+    assert_contains "$OUT" "config target acme-backup backup-user" "help con esempi"
+    su_run config
+    assert_contains "$OUT" "owner: (non dichiarato)" "nessun owner impostato"
+    assert_contains "$OUT" "account gh: (account attivo)" "nessun account impostato"
     assert_contains "$OUT" "Attivo ora: me" "account attivo mostrato"
 
     # Senza account impostati: nessun switch
     run_sync
-    assert_rc 0 "$RC" "sync senza setuser"
+    assert_rc 0 "$RC" "sync senza config"
     assert_not_contains "$OUT" "Account gh" "nessun cambio di account"
 
-    su_run setuser remote alice
-    assert_rc 0 "$RC" "setuser remote (= origin)"
-    su_run setuser personal me -n
-    assert_contains "$OUT" "[DRY]" "setuser in dry-run"
-    assert_eq "" "$(git config --global --get mirror-all.user.remote-personal)" "dry-run: config invariata"
-    su_run setuser remote-personal me
-    assert_eq "alice" "$(git config --global --get mirror-all.user.origin)" "utente origin salvato"
-    assert_eq "me" "$(git config --global --get mirror-all.user.remote-personal)" "utente destinazione salvato"
-    su_run setuser boh x
+    # Solo l'account, senza owner (owner e account sono indipendenti)
+    su_run config origin --user alice
+    assert_rc 0 "$RC" "config origin --user"
+    assert_eq "alice" "$(git config --global --get mirror-all.user.origin)" "account origin salvato"
+    assert_eq "" "$(git config --global --get mirror-all.owner.origin)" "--user non imposta l'owner"
+    su_run config target --user me -n
+    assert_contains "$OUT" "[DRY]" "config in dry-run"
+    assert_eq "" "$(git config --global --get mirror-all.user.target)" "dry-run: config invariata"
+    su_run config target --user me
+    assert_eq "me" "$(git config --global --get mirror-all.user.target)" "account target salvato"
+    su_run config boh x
     assert_rc 2 "$RC" "lato sconosciuto"
+    su_run config origin x --user y z
+    assert_rc 1 "$RC" "troppi argomenti"
+    su_run status --user x
+    assert_rc 1 "$RC" "--user solo per config"
 
     OUT=$(PATH="$T/bin:$PATH" "$MIRROR" sync -C "$W" 2>&1); RC=$?
-    assert_rc 0 "$RC" "sync con setuser"
+    assert_rc 0 "$RC" "sync con config"
     assert_contains "$OUT" "Account gh per origin: alice" "sync attiva l'account di origin"
     assert_contains "$OUT" "Account gh ripristinato: me" "account ripristinato"
     assert_eq "me" "$(cat "$GHSTUB/active")" "account attivo come prima"
 
     run_all
-    assert_rc 0 "$RC" "all con setuser"
+    assert_rc 0 "$RC" "all con config"
     assert_contains "$OUT" "Account gh per origin: alice" "all: origin"
-    assert_contains "$OUT" "Account gh per destinazione: me" "all: destinazione"
+    assert_contains "$OUT" "Account gh per target: me" "all: target"
     assert_true "mirror sull'account di destinazione" same_refs "$S/app.git" "$(dest app)"
     assert_eq "me" "$(cat "$GHSTUB/active")" "all: account ripristinato"
 
     echo alice > "$GHSTUB/active"
-    OUT=$(PATH="$T/bin:$PATH" "$MIRROR" report -C "$W" 2>&1); RC=$?
-    assert_rc 0 "$RC" "report con setuser"
-    assert_contains "$OUT" "Account gh per destinazione: me" "report: parte destinazione"
-    assert_contains "$OUT" "Account gh ripristinato: alice" "report: ripristino"
-    assert_eq "alice" "$(cat "$GHSTUB/active")" "report: account di partenza"
+    OUT=$(PATH="$T/bin:$PATH" "$MIRROR" status -C "$W" 2>&1); RC=$?
+    assert_rc 0 "$RC" "status con config"
+    assert_contains "$OUT" "Account gh per target: me" "status: parte target"
+    assert_contains "$OUT" "Account gh ripristinato: alice" "status: ripristino"
+    assert_eq "alice" "$(cat "$GHSTUB/active")" "status: account di partenza"
     echo me > "$GHSTUB/active"
 
-    su_run setuser origin bob
+    su_run config origin --user bob
     assert_contains "$OUT" "non risulta loggato in gh" "avviso account non loggato"
     OUT=$(PATH="$T/bin:$PATH" "$MIRROR" sync -C "$W" 2>&1); RC=$?
     assert_rc 1 "$RC" "sync con account non loggato"
     assert_contains "$OUT" "Account gh 'bob' (origin) non loggato" "messaggio account non loggato"
     assert_eq "me" "$(cat "$GHSTUB/active")" "nessun cambio se l'account manca"
 
-    su_run setuser origin --unset
-    assert_eq "" "$(git config --global --get mirror-all.user.origin)" "--unset"
-    su_run setuser remote-personal --unset
+    # Owner e account insieme; --unset di uno solo o di entrambi
+    su_run config origin src alice
+    assert_eq "src|alice" "$(git config --global --get mirror-all.owner.origin)|$(git config --global --get mirror-all.user.origin)" "owner + account"
+    su_run config target src
+    assert_rc 1 "$RC" "stesso owner sui due lati"
+    su_run config target me
+    su_run config
+    assert_contains "$OUT" "origin  owner: src" "config mostra l'owner"
+    assert_contains "$OUT" "account gh: alice" "config mostra l'account"
+    su_run config origin --unset user
+    assert_eq "src|" "$(git config --global --get mirror-all.owner.origin)|$(git config --global --get mirror-all.user.origin)" "--unset user: l'owner resta"
+    su_run config origin --unset
+    assert_eq "|" "$(git config --global --get mirror-all.owner.origin)|$(git config --global --get mirror-all.user.origin)" "--unset: entrambi rimossi"
+    su_run config target --unset owner
+    assert_eq "|me" "$(git config --global --get mirror-all.owner.target)|$(git config --global --get mirror-all.user.target)" "--unset owner: l'account resta"
+    su_run config target --unset
+
+    # Chiavi di una versione precedente: avviso con il comando per migrare
+    git config --global mirror-all.owner.personal me
+    su_run config
+    assert_contains "$OUT" "Config di una versione precedente ignorata" "avviso chiavi vecchie"
+    assert_contains "$OUT" "config target me && git config --global --unset mirror-all.owner.personal" "comando di migrazione"
+    git config --global --unset mirror-all.owner.personal
     unset STUB_ACCOUNTS
     unset -f su_run
+}
+
+# Invocazione tramite il symlink 'mall': help e versione mostrano il nome del
+# symlink.
+test_mall_alias() {
+    setup_fixture alias
+    mkdir -p "$T/links"
+    ln -s "$MIRROR" "$T/links/mall"
+    OUT=$("$T/links/mall" --version 2>&1); RC=$?
+    assert_rc 0 "$RC" "mall --version"
+    assert_eq "mall dev" "$OUT" "versione con il nome del symlink"
+    OUT=$("$T/links/mall" --help 2>&1)
+    assert_contains "$OUT" "Usage: mall <command>" "help con il nome del symlink"
+    OUT=$(PATH="$T/nogh:$PATH" "$T/links/mall" sync -C "$W" 2>&1); RC=$?
+    assert_rc 0 "$RC" "sync tramite mall"
 }
 
 # Ref remoti corrotti (fetch interrotto): report li segnala senza i warning di
@@ -1088,7 +1134,7 @@ test_broken_remote_refs() {
     setup_fixture brokenref
     run_sync
     : > "$W/.git/refs/remotes/origin/rotto"
-    OUT=$(PATH="$T/bin:$PATH" "$MIRROR" report -C "$W" 2>&1); RC=$?
+    OUT=$(PATH="$T/bin:$PATH" "$MIRROR" status -C "$W" 2>&1); RC=$?
     assert_rc 0 "$RC" "report con ref corrotto"
     assert_contains "$OUT" "1 ref locali corrotti (fetch interrotto?): refs/remotes/origin/rotto" "report segnala il ref"
     assert_not_contains "$OUT" "ignoring broken ref" "nessun warning di git"
@@ -1124,7 +1170,7 @@ test_rewrite_detection() {
     )
     run_sync
     assert_rc 0 "$RC" "sync dopo il force push"
-    OUT=$(PATH="$T/bin:$PATH" "$MIRROR" report -C "$W" --no-submodules 2>&1); RC=$?
+    OUT=$(PATH="$T/bin:$PATH" "$MIRROR" status -C "$W" --no-submodules 2>&1); RC=$?
     assert_rc 0 "$RC" "report dopo il force push"
     assert_contains "$OUT" "da aggiornare 1 · da riscrivere 2" "report: conteggi separati"
     assert_contains "$OUT" "~ aggiorna  branch main" "report: fast-forward"
@@ -1149,7 +1195,7 @@ test_uninitialized_not_branch_only() {
     assert_rc 0 "$RC" "sync -n con sottomodulo non inizializzato"
     assert_contains "$OUT" "non inizializzato (verrebbe inizializzato)" "dry-run: verrebbe inizializzato"
     assert_not_contains "$OUT" "Sottomoduli presenti solo su altri branch" "dry-run: nessuna copia locale in più"
-    OUT=$(PATH="$T/bin:$PATH" "$MIRROR" report -C "$W" 2>&1); RC=$?
+    OUT=$(PATH="$T/bin:$PATH" "$MIRROR" status -C "$W" 2>&1); RC=$?
     assert_not_contains "$OUT" "copia locale non ancora creata" "report: nessuna copia locale in più"
     run_sync
     assert_rc 0 "$RC" "sync reale"
@@ -1248,29 +1294,29 @@ test_compare_and_push() {
 
     cmp_run compare
     assert_rc 0 "$RC" "compare nei due sensi"
-    assert_contains "$OUT" "fix/x · esiste solo su personal" "personal → origin: branch nuovo"
-    assert_contains "$OUT" "feature · personal ha 1 commit in più" "personal → origin: avanti"
-    assert_contains "$OUT" "main · origin ha 1 commit in più" "origin → personal: avanti"
-    assert_contains "$OUT" "div · origin +1, personal +1 · merge a mano" "divergente"
-    assert_contains "$OUT" "push personal origin feature fix/x" "comando suggerito personal → origin"
-    assert_contains "$OUT" "push origin personal main" "comando suggerito origin → personal"
-    cmp_run compare personal origin
-    assert_contains "$OUT" "Confronto: cosa ha personal in più di origin" "compare personal origin"
+    assert_contains "$OUT" "fix/x · esiste solo su target" "target → origin: branch nuovo"
+    assert_contains "$OUT" "feature · target ha 1 commit in più" "target → origin: avanti"
+    assert_contains "$OUT" "main · origin ha 1 commit in più" "origin → target: avanti"
+    assert_contains "$OUT" "div · origin +1, target +1 · merge a mano" "divergente"
+    assert_contains "$OUT" "push target origin feature fix/x" "comando suggerito target → origin"
+    assert_contains "$OUT" "push origin target main" "comando suggerito origin → target"
+    cmp_run compare target origin
+    assert_contains "$OUT" "Confronto: cosa ha target in più di origin" "compare target origin"
     assert_not_contains "$OUT" "main · origin ha 1 commit in più" "solo la direzione richiesta"
-    assert_contains "$OUT" "div · origin +1, personal +1" "i divergenti sempre"
-    cmp_run compare origin personal
-    assert_contains "$OUT" "main · origin ha 1 commit in più" "compare origin personal"
-    assert_not_contains "$OUT" "fix/x · esiste solo su personal" "invertito: niente personal → origin"
+    assert_contains "$OUT" "div · origin +1, target +1" "i divergenti sempre"
+    cmp_run compare origin target
+    assert_contains "$OUT" "main · origin ha 1 commit in più" "compare origin target"
+    assert_not_contains "$OUT" "fix/x · esiste solo su target" "invertito: niente target → origin"
     cmp_run compare origin
     assert_rc 1 "$RC" "compare con un solo lato"
 
-    cmp_run push personal origin fix/x feature -n
-    assert_contains "$OUT" "[DRY]    git -C $W push origin refs/remotes/remote-personal/fix/x:refs/heads/fix/x" "dry-run: push stampato"
+    cmp_run push target origin fix/x feature -n
+    assert_contains "$OUT" "[DRY]    git -C $W push origin refs/remotes/target/fix/x:refs/heads/fix/x" "dry-run: push stampato"
     assert_eq "" "$(git -C "$S/app.git" for-each-ref refs/heads/fix/x)" "dry-run: origin invariato"
 
-    cmp_run push personal origin fix/x feature div
+    cmp_run push target origin fix/x feature div
     assert_rc 1 "$RC" "push con un branch divergente: FAIL"
-    assert_contains "$OUT" "div: divergenti (personal +1, origin +1): serve un merge" "divergente non portato"
+    assert_contains "$OUT" "div: divergenti (target +1, origin +1): serve un merge" "divergente non portato"
     assert_eq "$(git -C "$(dest app)" rev-parse fix/x)" "$(git -C "$S/app.git" rev-parse fix/x)" "fix/x creato su origin"
     assert_eq "$(git -C "$(dest app)" rev-parse feature)" "$(git -C "$S/app.git" rev-parse feature)" "feature aggiornato su origin"
     assert_eq "$(git -C "$(dest remotegui)" rev-parse fix/x)" "$(git -C "$S/remotegui.git" rev-parse fix/x)" "fix/x portato anche nel sottomodulo"
@@ -1279,17 +1325,17 @@ test_compare_and_push() {
     l_root=$(grep -n "(root)" <<<"$OUT" | head -1 | cut -d: -f1)
     assert_true "prima il sottomodulo, poi la root" test "$l_sub" -lt "$l_root"
 
-    cmp_run push origin personal main
-    assert_rc 0 "$RC" "push origin personal"
-    assert_eq "$(git -C "$S/app.git" rev-parse main)" "$(git -C "$(dest app)" rev-parse main)" "main portato su personal"
+    cmp_run push origin target main
+    assert_rc 0 "$RC" "push origin target"
+    assert_eq "$(git -C "$S/app.git" rev-parse main)" "$(git -C "$(dest app)" rev-parse main)" "main portato su target"
 
-    cmp_run compare personal origin
-    assert_contains "$OUT" "personal → origin 0 · divergenti 1" "dopo il push resta solo il divergente"
-    cmp_run push personal origin
+    cmp_run compare target origin
+    assert_contains "$OUT" "target → origin 0 · divergenti 1" "dopo il push resta solo il divergente"
+    cmp_run push target origin
     assert_rc 1 "$RC" "push senza branch"
-    cmp_run push personal personal fix/x
+    cmp_run push target target fix/x
     assert_rc 1 "$RC" "push con lo stesso lato"
-    cmp_run push origin personal --all -n --no-submodules
+    cmp_run push origin target --all -n --no-submodules
     assert_not_contains "$OUT" "Errore inatteso" "push --all con elenco vuoto: nessun errore"
     run_mirror -n --prune --keep-actions
     assert_contains "$OUT" "Opzioni:           --prune --keep-actions" "intestazione: opzioni sulla stessa riga"
@@ -1315,7 +1361,7 @@ test_compare_and_push() {
     run_sync
     local before
     before=$(git -C "$S/app.git" rev-parse sub-div)
-    cmp_run push personal origin sub-div
+    cmp_run push target origin sub-div
     assert_rc 1 "$RC" "sottomodulo divergente: FAIL"
     assert_contains "$OUT" "sub-div: divergenti" "il sottomodulo è divergente"
     assert_contains "$OUT" "sub-div: non lo porto, il sottomodulo remoteguilibrary non è stato portato" "la root salta il branch"
@@ -1323,10 +1369,10 @@ test_compare_and_push() {
     unset -f cmp_run
 }
 
-# Proprietari dei due lati (repos owner / owner) e remote coerenti: un clone
-# fatto da personal ha origin → personal; remotes lo segnala, sync si rifiuta,
-# fix-remotes lo sistema (origin → proprietario di origin, remote-personal →
-# personal) e da lì tutto funziona. "src" è il proprietario di origin nel test.
+# Owner dei due lati (repos config / config) e remote coerenti: un clone
+# fatto dal target ha origin → target; 'remotes' lo segnala, sync si rifiuta,
+# 'remotes fix' lo sistema (origin → owner di origin, target → owner del
+# target) e da lì tutto funziona. "src" è l'owner di origin nel test.
 test_owners_and_fix_remotes() {
     setup_fixture owners
     run_sync
@@ -1341,80 +1387,168 @@ test_owners_and_fix_remotes() {
     pj() { OUT=$(cd "$P" && PATH="$T/${PJ_BIN:-bin}:$PATH" "$MIRROR" "$@" 2>&1); RC=$?; }
 
     pj repos add app-work pclone
-    pj repos owner origin src
-    pj repos owner personal me
-    assert_rc 0 "$RC" "repos owner"
-    assert_eq $'#@origin src\n#@personal me' "$(grep '^#@' "$P/.mirror-all-repos")" "proprietari salvati nella lista"
-    pj repos owner
-    assert_contains "$OUT" "origin    src" "repos owner mostra i proprietari"
-    pj repos owner origin me
-    assert_rc 1 "$RC" "stesso proprietario sui due lati"
+    pj repos config origin src
+    pj repos config target me
+    assert_rc 0 "$RC" "repos config"
+    assert_eq $'#@origin src\n#@target me' "$(grep '^#@' "$P/.mirror-all-repos")" "owner salvati nella lista"
+    pj repos config
+    assert_contains "$OUT" "origin  owner: src" "repos config mostra gli owner"
+    pj repos config origin me
+    assert_rc 1 "$RC" "stesso owner sui due lati"
+    pj repos config target --user alice
+    assert_eq "#@target me alice" "$(grep '^#@target' "$P/.mirror-all-repos")" "repos config --user: solo l'account"
+    pj repos config target --unset user
+    assert_eq "#@target me" "$(grep '^#@target' "$P/.mirror-all-repos")" "repos config --unset user"
+    pj repos config origin --unset
+    pj repos config origin --user alice
+    assert_eq "#@origin - alice" "$(grep '^#@origin' "$P/.mirror-all-repos")" "solo l'account, senza owner"
+    pj repos config origin src
+    assert_eq "#@origin src alice" "$(grep '^#@origin' "$P/.mirror-all-repos")" "owner aggiunto, account conservato"
+    pj repos config origin --unset user
+    printf '#@personal me\n' >> "$P/.mirror-all-repos"
+    pj repos
+    assert_contains "$OUT" "'#@personal' di una versione precedente ignorata" "direttiva vecchia segnalata"
+    sed -i '/^#@personal/d' "$P/.mirror-all-repos"
 
     pj repos remotes
     assert_rc 0 "$RC" "repos remotes"
-    assert_contains "$OUT" "origin punta a me (personal)" "clone da personal segnalato"
+    assert_contains "$OUT" "origin punta a me (target)" "clone dal target segnalato"
     assert_contains "$OUT" "2 repository: 1 OK, 1 DIFF, 0 FAIL" "un repo coerente, uno no"
+    pj repos remotes check
+    assert_contains "$OUT" "2 repository: 1 OK, 1 DIFF, 0 FAIL" "remotes check = remotes"
+    pj repos remotes boh
+    assert_rc 2 "$RC" "azione di remotes sconosciuta"
 
     PJ_BIN=nogh pj repos sync
-    assert_rc 1 "$RC" "sync rifiutato sul clone da personal"
-    assert_contains "$OUT" "nessun remote verso src: 'origin' punta a me (personal)" "messaggio con fix-remotes"
-    assert_contains "$OUT" "repos fix-remotes" "suggerisce fix-remotes"
+    assert_rc 1 "$RC" "sync rifiutato sul clone dal target"
+    assert_contains "$OUT" "nessun remote verso src: 'origin' punta a me (target)" "messaggio con remotes fix"
+    assert_contains "$OUT" "remotes fix" "suggerisce remotes fix"
 
-    pj repos fix-remotes -n
-    assert_contains "$OUT" "[DRY]    git -C $P/pclone remote rename origin remote-personal" "dry-run: rinomina"
+    pj repos remotes fix -n
+    assert_contains "$OUT" "[DRY]    git -C $P/pclone remote rename origin target" "dry-run: rinomina"
     assert_contains "$OUT" "[DRY]    git -C $P/pclone remote add origin $S/app.git" "dry-run: aggiunge origin"
     assert_eq "$(dest app)" "$(git -C "$P/pclone" remote get-url origin)" "dry-run: remote invariati"
 
-    pj repos fix-remotes
-    assert_rc 0 "$RC" "repos fix-remotes"
-    assert_eq "$S/app.git" "$(git -C "$P/pclone" remote get-url origin)" "origin → proprietario di origin"
-    assert_eq "$(dest app)" "$(git -C "$P/pclone" remote get-url remote-personal)" "remote-personal → personal"
+    pj repos remotes fix
+    assert_rc 0 "$RC" "repos remotes fix"
+    assert_eq "$S/app.git" "$(git -C "$P/pclone" remote get-url origin)" "origin → owner di origin"
+    assert_eq "$(dest app)" "$(git -C "$P/pclone" remote get-url target)" "target → owner del target"
     assert_eq "refs/remotes/origin/main" "$(git -C "$P/pclone" for-each-ref --format='%(upstream)' refs/heads/main)" "upstream di main su origin"
     assert_eq "$S/remotegui.git" "$(git -C "$P/pclone/remoteguilibrary" remote get-url origin)" "sistemato anche il sottomodulo"
     pj repos remotes
-    assert_contains "$OUT" "2 repository: 2 OK, 0 DIFF, 0 FAIL" "dopo fix-remotes tutto coerente"
+    assert_contains "$OUT" "2 repository: 2 OK, 0 DIFF, 0 FAIL" "dopo remotes fix tutto coerente"
     PJ_BIN=nogh pj repos sync
-    assert_rc 0 "$RC" "sync su tutta la lista dopo fix-remotes"
+    assert_rc 0 "$RC" "sync su tutta la lista dopo remotes fix"
 
-    # Singolo repo: proprietari globali (owner), senza lista
+    # origin e target puntano entrambi al target (es. dopo un 'git submodule
+    # sync' che ha risolto gli URL relativi rispetto al target): remotes fix lo
+    # ripunta solo con --force-origin, dopo aver verificato che il repo esista.
+    local sub="$P/pclone/remoteguilibrary"
+    git -C "$sub" remote set-url origin "$(dest remotegui)"
+    pj remotes -C pclone --origin-owner src --owner me
+    assert_contains "$OUT" "origin punta a me (target), come target" "remotes: origin sul target"
+    assert_contains "$OUT" "remotes fix --force-origin" "suggerisce --force-origin"
+    pj remotes fix -C pclone --origin-owner src --owner me
+    assert_rc 1 "$RC" "senza --force-origin: FAIL"
+    assert_eq "$(dest remotegui)" "$(git -C "$sub" remote get-url origin)" "senza --force-origin: origin invariato"
+    pj remotes --force-origin -C pclone --origin-owner src --owner me
+    assert_rc 1 "$RC" "--force-origin solo con remotes fix"
+    pj remotes fix --force-origin -C pclone --origin-owner src --owner me -n
+    assert_contains "$OUT" "[DRY]    git -C $sub remote set-url origin $S/remotegui.git" "dry-run: set-url"
+    pj remotes fix --force-origin -C pclone --origin-owner src --owner me
+    assert_rc 0 "$RC" "remotes fix --force-origin"
+    assert_eq "$S/remotegui.git" "$(git -C "$sub" remote get-url origin)" "origin ripuntato all'owner di origin"
+    assert_eq "$(dest remotegui)" "$(git -C "$sub" remote get-url target)" "target invariato"
+    # Repo assente sull'owner di origin: nessuna modifica
+    git -C "$sub" remote set-url origin "$T/gh/me/nonesiste.git"
+    git -C "$sub" remote set-url target "$T/gh/me/nonesiste.git"
+    pj remotes fix --force-origin -C pclone --origin-owner src --owner me
+    assert_rc 1 "$RC" "origin di destinazione non raggiungibile"
+    assert_contains "$OUT" "$T/src/nonesiste.git non raggiungibile" "messaggio repo non trovato"
+    assert_eq "$T/gh/me/nonesiste.git" "$(git -C "$sub" remote get-url origin)" "origin non toccato"
+    git -C "$sub" remote set-url origin "$S/remotegui.git"
+    git -C "$sub" remote set-url target "$(dest remotegui)"
+
+    # Singolo repo: owner globali (config), senza lista
     git clone -q "$(dest app)" "$T/single"
     one() { OUT=$(PATH="$T/bin:$PATH" "$MIRROR" "$@" 2>&1); RC=$?; }
-    one owner origin src
-    one owner personal me alice
+    one config origin src
+    one config target me alice
     assert_eq "src" "$(git config --global --get mirror-all.owner.origin)" "owner origin globale"
-    assert_eq "alice" "$(git config --global --get mirror-all.user.remote-personal)" "owner con account gh"
-    one owner
-    assert_contains "$OUT" "personal  me · account gh: alice" "owner mostra proprietari e account"
-    git config --global --unset mirror-all.user.remote-personal
+    assert_eq "alice" "$(git config --global --get mirror-all.user.target)" "config con account gh"
+    git config --global --unset mirror-all.user.target
     one remotes -C "$T/single"
-    assert_contains "$OUT" "origin punta a me (personal)" "remotes sul singolo repo"
-    one fix-remotes -C "$T/single"
-    assert_rc 0 "$RC" "fix-remotes sul singolo repo"
+    assert_contains "$OUT" "origin punta a me (target)" "remotes sul singolo repo"
+    one remotes fix -C "$T/single"
+    assert_rc 0 "$RC" "remotes fix sul singolo repo"
     assert_eq "$S/app.git" "$(git -C "$T/single" remote get-url origin)" "singolo repo sistemato"
     OUT=$(PATH="$T/nogh:$PATH" "$MIRROR" sync -C "$T/single" 2>&1); RC=$?
-    assert_rc 0 "$RC" "sync sul singolo repo dopo fix-remotes"
-    # Clone nuovo da origin: fix-remotes aggiunge remote-personal (root e
-    # sottomoduli) dove il repo esiste su personal, così compare funziona
-    # prima di qualsiasi mirror; se su personal non c'è, lo lascia a mirror.
+    assert_rc 0 "$RC" "sync sul singolo repo dopo remotes fix"
+    # Clone nuovo da origin: remotes fix aggiunge target (root e sottomoduli)
+    # dove il repo esiste sul target, così compare funziona prima di qualsiasi
+    # mirror; se sul target non c'è, lo lascia a mirror.
     git clone -q --recurse-submodules "$S/app.git" "$T/fresh" 2>/dev/null
     one remotes -C "$T/fresh"
-    assert_contains "$OUT" "nessun remote-personal verso me" "remotes: personal mancante"
-    one fix-remotes -C "$T/fresh" -n
-    assert_contains "$OUT" "[DRY]    git -C $T/fresh remote add remote-personal $(dest app)" "dry-run: aggiunge remote-personal"
-    one fix-remotes -C "$T/fresh"
-    assert_rc 0 "$RC" "fix-remotes su un clone nuovo da origin"
-    assert_eq "$(dest app)" "$(git -C "$T/fresh" remote get-url remote-personal)" "remote-personal nella root"
-    assert_eq "$(dest remotegui)" "$(git -C "$T/fresh/remoteguilibrary" remote get-url remote-personal)" "remote-personal nel sottomodulo"
+    assert_contains "$OUT" "nessun target verso me" "remotes: target mancante"
+    one remotes fix -C "$T/fresh" -n
+    assert_contains "$OUT" "[DRY]    git -C $T/fresh remote add target $(dest app)" "dry-run: aggiunge target"
+    one remotes fix -C "$T/fresh"
+    assert_rc 0 "$RC" "remotes fix su un clone nuovo da origin"
+    assert_eq "$(dest app)" "$(git -C "$T/fresh" remote get-url target)" "target nella root"
+    assert_eq "$(dest remotegui)" "$(git -C "$T/fresh/remoteguilibrary" remote get-url target)" "target nel sottomodulo"
     one compare -C "$T/fresh"
     assert_rc 0 "$RC" "compare subito dopo, senza mirror"
     git clone -q "$S/tools.git" "$T/fresh-tools" 2>/dev/null
-    one fix-remotes -C "$T/fresh-tools"
-    assert_rc 0 "$RC" "repo non ancora su personal: nessun errore"
-    assert_contains "$OUT" "il remote remote-personal lo aggiungerà mirror" "lasciato a mirror"
+    one remotes fix -C "$T/fresh-tools"
+    assert_rc 0 "$RC" "repo non ancora sul target: nessun errore"
+    assert_contains "$OUT" "il remote target lo aggiungerà mirror" "lasciato a mirror"
     git config --global --unset mirror-all.owner.origin
-    git config --global --unset mirror-all.owner.personal
+    git config --global --unset mirror-all.owner.target
     unset MIRROR_ORIGIN_URL_TEMPLATE
     unset -f pj one
+}
+
+# Branch corrente che segue il target: 'git submodule sync' e 'submodule
+# init' risolverebbero gli URL relativi (../remotegui.git) rispetto al target,
+# ripuntando origin dei sottomoduli al target. sync li risolve sempre rispetto
+# al remote sorgente del padre.
+test_submodule_sync_tracks_target() {
+    setup_fixture subsync
+    run_sync
+    run_mirror
+    assert_rc 0 "$RC" "mirror iniziale"
+    git -C "$W" fetch -q target
+    git -C "$W" branch -q --set-upstream-to=target/main main
+    local sub="$W/remoteguilibrary"
+
+    run_sync
+    assert_rc 0 "$RC" "sync con il branch corrente che segue il target"
+    assert_contains "$OUT" "Il branch corrente 'main' segue 'target'" "avviso"
+    assert_eq "$S/remotegui.git" "$(git -C "$sub" remote get-url origin)" "origin del sottomodulo invariato"
+    assert_eq "$S/remotegui.git" "$(git -C "$W" config --get submodule.remoteguilibrary.url)" "URL in .git/config dalla sorgente"
+    assert_eq "$S/protobuf.git" "$(git -C "$sub/third_party/protobuf" remote get-url origin)" "annidato invariato"
+    assert_eq "$(dest remotegui)" "$(git -C "$sub" remote get-url target)" "target del sottomodulo invariato"
+
+    # Sottomodulo da inizializzare: clonato da origin, non dal target
+    git -C "$W" submodule deinit -q -f remoteguilibrary
+    rm -rf "$W/.git/modules/remoteguilibrary"
+    git -C "$W" config --unset submodule.remoteguilibrary.url || true
+    run_sync
+    assert_rc 0 "$RC" "sync con sottomodulo da inizializzare"
+    assert_eq "$S/remotegui.git" "$(git -C "$sub" remote get-url origin)" "nuovo clone da origin"
+
+    # Sottomodulo con origin già ripuntato al target (danno di una versione
+    # precedente): sync lo riporta all'URL di origin.
+    git -C "$sub" remote set-url origin "$(dest remotegui)"
+    git -C "$W" config submodule.remoteguilibrary.url "$(dest remotegui)"
+    run_sync
+    assert_rc 0 "$RC" "sync ripara origin del sottomodulo"
+    assert_contains "$OUT" "Remote 'origin' del sottomodulo: $(dest remotegui) → $S/remotegui.git" "riparazione annunciata"
+    assert_eq "$S/remotegui.git" "$(git -C "$sub" remote get-url origin)" "origin riparato"
+
+    # Il comportamento di git che la correzione evita, sullo stesso stato
+    git -C "$W" submodule sync -q
+    assert_eq "$(dest remotegui)" "$(git -C "$sub" remote get-url origin)" "git submodule sync ripunta al target"
 }
 
 # Repository vuoto su origin: sync ok, mirror crea il repo vuoto su personal
@@ -1433,16 +1567,16 @@ test_empty_repository() {
     assert_true "dry-run: repo di destinazione non creato" test ! -d "$(dest vuoto)"
     er mirror
     assert_rc 0 "$RC" "mirror di un repo vuoto"
-    assert_contains "$OUT" "origin vuoto · repo vuoto su personal" "repo vuoto copiato"
-    assert_true "repo vuoto creato su personal" test -d "$(dest vuoto)"
-    assert_eq "$(dest vuoto)" "$(git -C "$T/vuoto" remote get-url remote-personal)" "remote di destinazione aggiunto"
+    assert_contains "$OUT" "origin vuoto · repo vuoto sul target" "repo vuoto copiato"
+    assert_true "repo vuoto creato su target" test -d "$(dest vuoto)"
+    assert_eq "$(dest vuoto)" "$(git -C "$T/vuoto" remote get-url target)" "remote di destinazione aggiunto"
     er compare
     assert_rc 0 "$RC" "compare di un repo vuoto"
-    assert_contains "$OUT" "uguali 0 · personal → origin 0 · origin → personal 0 · divergenti 0" "compare: nulla da portare"
-    er push personal origin --all
+    assert_contains "$OUT" "uguali 0 · target → origin 0 · origin → target 0 · divergenti 0" "compare: nulla da portare"
+    er push target origin --all
     assert_rc 0 "$RC" "push --all di un repo vuoto"
     assert_not_contains "$OUT" "Errore inatteso" "push --all senza branch da portare: nessun errore"
-    er report
+    er status
     assert_not_contains "$OUT" "Errore inatteso" "report di un repo vuoto: nessun errore"
     unset -f er
 }
@@ -1487,40 +1621,49 @@ test_unmirror() {
 
 test_update() {
     setup_fixture update
-    # Copia degli script in una cartella "installata" e due release finte
-    local inst="$T/installato"
-    mkdir -p "$inst" "$T/gh/releases/v9.9.9"
+    # Copia dello script in una cartella "installata", symlink 'mall' in
+    # un'altra cartella e due release finte
+    local inst="$T/installato" links="$T/links"
+    mkdir -p "$inst" "$links" "$T/gh/releases/v9.9.9"
     cp "$MIRROR" "$inst/"
-    # vecchio unmirror.sh installato da una release precedente: va rimosso
-    printf "#!/usr/bin/env bash\n#\n# unmirror.sh — Reset dell'ambiente di mirroring\n" > "$inst/unmirror.sh"
     printf '#!/bin/sh\n' > "$inst/altro.sh"
+    ln -s ../installato/mirror-all "$links/mall"          # symlink relativo
+    ln -s "$inst/mirror-all" "$links/mirror-all-abs"       # symlink assoluto
     "$ROOT/tools/package.sh" 9.9.9 "$T/gh/releases/v9.9.9" >/dev/null
     cp -r "$T/gh/releases/v9.9.9" "$T/gh/releases/latest"
+    assert_eq "mirror-all-9.9.9/LICENSE|mirror-all-9.9.9/README.md|mirror-all-9.9.9/mirror-all" \
+        "$(tar -tzf "$T/gh/releases/v9.9.9/mirror-all-9.9.9.tar.gz" | grep -v '/$' | sort | paste -sd'|' -)" "contenuto del pacchetto"
 
     OUT=$(PATH="$T/bin:$PATH" "$inst/mirror-all" update -n 2>&1); RC=$?
     assert_rc 0 "$RC" "update dry-run"
     assert_contains "$OUT" "verrebbe installata la versione 9.9.9" "dry-run indica la versione"
     assert_eq "mirror-all dev" "$("$inst/mirror-all" --version)" "dry-run non sostituisce"
 
-    OUT=$(PATH="$T/bin:$PATH" "$inst/mirror-all" update 2>&1); RC=$?
-    assert_rc 0 "$RC" "update"
+    # Da un symlink relativo: si aggiorna il file reale, il symlink resta
+    OUT=$(PATH="$T/bin:$PATH" "$links/mall" update 2>&1); RC=$?
+    assert_rc 0 "$RC" "update tramite mall"
     assert_contains "$OUT" "Checksum SHA256 verificato" "checksum verificato"
+    assert_contains "$OUT" "Aggiornato alla versione 9.9.9: $inst/mirror-all" "aggiorna il file reale"
     assert_eq "mirror-all 9.9.9" "$("$inst/mirror-all" --version)" "mirror-all aggiornato"
-    assert_true "vecchio unmirror.sh rimosso" test ! -e "$inst/unmirror.sh"
+    assert_eq "mall 9.9.9" "$("$links/mall" --version)" "mall punta alla nuova versione"
+    assert_true "mall è ancora un symlink" test -L "$links/mall"
+    assert_eq "../installato/mirror-all" "$(readlink "$links/mall")" "symlink invariato"
+    assert_true "nessun file nella cartella del symlink" test ! -e "$links/mirror-all"
     assert_true "altri file intatti" test -f "$inst/altro.sh"
     assert_true "eseguibile" test -x "$inst/mirror-all"
 
-    OUT=$(PATH="$T/bin:$PATH" "$inst/mirror-all" update 2>&1); RC=$?
-    assert_contains "$OUT" "Già alla versione 9.9.9" "nessun aggiornamento se già aggiornato"
+    OUT=$(PATH="$T/bin:$PATH" "$links/mirror-all-abs" update 2>&1); RC=$?
+    assert_contains "$OUT" "Già alla versione 9.9.9" "symlink assoluto: nessun aggiornamento se già aggiornato"
 
     # Archivio manomesso: checksum errato, niente sostituzione
     mkdir -p "$T/gh/releases/v6.6.6"
     "$ROOT/tools/package.sh" 6.6.6 "$T/gh/releases/v6.6.6" >/dev/null
     echo "manomesso" >> "$T/gh/releases/v6.6.6/mirror-all-6.6.6.tar.gz"
-    OUT=$(PATH="$T/bin:$PATH" "$inst/mirror-all" update --tag v6.6.6 2>&1); RC=$?
+    OUT=$(PATH="$T/bin:$PATH" "$links/mall" update --tag v6.6.6 2>&1); RC=$?
     assert_rc 1 "$RC" "checksum errato rifiutato"
     assert_contains "$OUT" "Checksum non valido" "messaggio checksum"
     assert_eq "mirror-all 9.9.9" "$("$inst/mirror-all" --version)" "versione invariata dopo checksum errato"
+    assert_true "symlink intatto dopo un errore" test -L "$links/mall"
 }
 
 # =============================================================================
@@ -1543,13 +1686,15 @@ TESTS=(
     test_source_remote
     test_exclude_own_script
     test_project_repos
-    test_setuser
+    test_config
+    test_mall_alias
     test_broken_remote_refs
     test_rewrite_detection
     test_uninitialized_not_branch_only
     test_fetch_no_recurse_and_corruption
     test_compare_and_push
     test_owners_and_fix_remotes
+    test_submodule_sync_tracks_target
     test_empty_repository
     test_unmirror
     test_update
