@@ -1,0 +1,13 @@
+# Release packages built by tools/package.sh
+/dist/
+*.tar.gz
+SHA256SUMS.txt
+
+# Test output
+test-results.txt
+
+# Editors and OS files
+.DS_Store
+*.swp
+.idea/
+.vscode/

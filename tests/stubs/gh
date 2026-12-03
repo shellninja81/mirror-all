@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+#
+# Stub di `gh` per i test: simula GitHub con repo bare locali.
+#   $GHSTUB/<owner>/<repo>.git   repository di destinazione
+#   $GHSTUB/calls.log            una riga per ogni invocazione
+# Variabili:
+#   STUB_SCOPES        scope stampati da `gh auth status` (vuoto = non stampati)
+#   STUB_ACTIONS_FAIL  se non vuota, la disattivazione di Actions fallisce
+#   STUB_USER          utente restituito da `gh api user` (default: me)
+#   STUB_ACCOUNTS      account loggati per `auth status`/`auth switch` (default: l'attivo)
+
+set -euo pipefail
+: "${GHSTUB:?GHSTUB non impostata}"
+printf 'gh %s\n' "$*" >> "$GHSTUB/calls.log"
+
+repo_dir() { printf '%s/%s.git\n' "$GHSTUB" "$1"; }
+
+# Account attivo: $GHSTUB/active (scritto da 'auth switch'), altrimenti STUB_USER
+active_user() {
+    if [[ -f $GHSTUB/active ]]; then cat "$GHSTUB/active"; else echo "${STUB_USER:-me}"; fi
+}
+
+case "${1:-} ${2:-}" in
+    "auth status")
+        # STUB_ACCOUNTS: account loggati (default: l'utente attivo)
+        for u in ${STUB_ACCOUNTS:-$(active_user)}; do
+            echo "  ✓ Logged in to github.com account $u (keyring)"
+        done
+        if [[ -n ${STUB_SCOPES:-} ]]; then
+            echo "  - Token scopes: $STUB_SCOPES"
+        fi
+        ;;
+    "auth switch")
+        # gh auth switch --hostname H --user U
+        u=""
+        while (( $# > 0 )); do [[ $1 == --user ]] && u=$2; shift; done
+        [[ " ${STUB_ACCOUNTS:-$(active_user)} " == *" $u "* ]] || { echo "not logged in as $u" >&2; exit 1; }
+        echo "$u" > "$GHSTUB/active"
+        ;;
+    "api user")
+        active_user
+        ;;
+    "api --silent")
+        # gh api --silent -X PUT repos/<owner>/<repo>/actions/permissions -F enabled=false
+        if [[ -n ${STUB_ACTIONS_FAIL:-} ]]; then
+            echo "HTTP 409: policy dell'organizzazione" >&2
+            exit 1
+        fi
+        echo "${5:-}" >> "$GHSTUB/actions.log"
+        ;;
+    "config get")
+        echo https
+        ;;
+    "repo view")
+        d=$(repo_dir "$3")
+        [[ -d $d ]] || { echo "GraphQL: Could not resolve to a Repository" >&2; exit 1; }
+        if [[ "$*" == *defaultBranchRef* ]]; then
+            # Come GitHub: repo vuoto -> nessun default branch
+            head=$(git -C "$d" symbolic-ref --short HEAD)
+            if git -C "$d" show-ref --verify -q "refs/heads/$head"; then
+                echo "$head"
+            else
+                echo ""
+            fi
+        fi
+        ;;
+    "repo create")
+        d=$(repo_dir "$3")
+        mkdir -p "$(dirname "$d")"
+        git init -q --bare "$d"
+        # Come GitHub: il default branch non può essere cancellato
+        cat > "$d/hooks/pre-receive" <<'HOOK'
+#!/usr/bin/env bash
+head=$(git symbolic-ref HEAD)
+zero=0000000000000000000000000000000000000000
+while read -r _old new ref; do
+    if [[ $ref == "$head" && $new == "$zero" ]]; then
+        echo "refusing to delete the current branch: $ref"
+        exit 1
+    fi
+done
+HOOK
+        chmod +x "$d/hooks/pre-receive"
+        echo "https://github.com/$3"
+        ;;
+    "repo edit")
+        # gh repo edit <slug> --default-branch <branch>
+        d=$(repo_dir "$3")
+        git -C "$d" show-ref --verify -q "refs/heads/$5" || { echo "branch $5 inesistente" >&2; exit 1; }
+        git -C "$d" symbolic-ref HEAD "refs/heads/$5"
+        ;;
+    "release download")
+        # gh release download [TAG] -R <repo> -p <pattern>... -D <dir>
+        # Le release sono cartelle $GHSTUB/releases/<tag> ("latest" = l'ultima).
+        shift 2
+        tag=latest
+        if [[ ${1:-} != -* && -n ${1:-} ]]; then
+            tag=$1
+            shift
+        fi
+        dest=""
+        while (( $# > 0 )); do
+            if [[ $1 == -D ]]; then
+                dest=$2
+            fi
+            shift
+        done
+        src="$GHSTUB/releases/$tag"
+        [[ -d $src ]] || { echo "release not found" >&2; exit 1; }
+        cp "$src"/* "$dest"/
+        ;;
+    "repo delete")
+        [[ ${4:-} == --yes ]] || { echo "manca --yes" >&2; exit 1; }
+        rm -rf "$(repo_dir "$3")"
+        ;;
+    *)
+        echo "stub gh: comando non gestito: $*" >&2
+        exit 1
+        ;;
+esac

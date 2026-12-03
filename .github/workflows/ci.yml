@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint (bash -n + shellcheck)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntax
+        run: bash -n mirror-all tests/run_tests.sh tests/stubs/gh tools/package.sh
+
+      - name: ShellCheck
+        run: |
+          shellcheck --version
+          shellcheck mirror-all tests/run_tests.sh tests/stubs/gh tools/package.sh
+
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-22.04]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: End-to-end tests
+        # shell: bash esplicito = "bash -eo pipefail": un test fallito non viene nascosto da tee
+        shell: bash
+        run: tests/run_tests.sh 2>&1 | tee test-results.txt
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-${{ matrix.os }}
+          path: test-results.txt
+          if-no-files-found: ignore

@@ -1,0 +1,117 @@
+name: Release
+
+# Push a tag like v1.0.0 (or v1.1.0-beta.1 for a pre-release) to test, package and publish a GitHub Release:
+#   git tag v1.0.0 && git push origin v1.0.0
+# The scripts update themselves from the latest release with: ./mirror-all update
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to release (e.g. 1.0.0). The tag v<version> is created on the selected branch.'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+    steps:
+      - id: v
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            version="${INPUT_VERSION#v}"
+          else
+            version="${GITHUB_REF_NAME#v}"
+          fi
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid version '$version' (expected X.Y.Z or X.Y.Z-suffix)"
+            exit 1
+          fi
+          prerelease=false
+          [[ "$version" == *-* ]] && prerelease=true
+          {
+            echo "version=$version"
+            echo "tag=v$version"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+          echo "Releasing $version (prerelease: $prerelease)"
+
+  test:
+    name: Lint & test
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck mirror-all tests/run_tests.sh tests/stubs/gh tools/package.sh
+      - run: tests/run_tests.sh
+
+  release:
+    name: Package & create GitHub Release
+    needs: [version, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Package
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          tools/package.sh "$VERSION" dist
+          cat dist/SHA256SUMS.txt
+          tar -tzf "dist/mirror-all-$VERSION.tar.gz"
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+          VERSION: ${{ needs.version.outputs.version }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
+        run: |
+          cat > notes.md <<NOTES
+          ## mirror-all $VERSION
+
+          Mirror one-way (origin = SSOT) di un repository e di tutti i suoi sottomoduli verso un account GitHub secondario.
+
+          | File | Contenuto |
+          |---|---|
+          | \`mirror-all-$VERSION.tar.gz\` | \`mirror-all\` (comandi sync, mirror, all, report, compare, push, unmirror, update, exclude, repos, setuser, owner, remotes, fix-remotes), \`README.md\` |
+          | \`SHA256SUMS.txt\` | checksum SHA256 dell'archivio |
+
+          Aggiornare un'installazione esistente (serve \`gh\` con accesso a questo repository):
+
+          \`\`\`bash
+          ./mirror-all update             # ultima release
+          ./mirror-all update --tag $TAG  # questa release
+          \`\`\`
+
+          Prima installazione:
+
+          \`\`\`bash
+          gh release download $TAG -R $GITHUB_REPOSITORY -p 'mirror-all-*.tar.gz' -p SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt && tar -xzf mirror-all-$VERSION.tar.gz
+          \`\`\`
+          NOTES
+
+          flags=(--title "v$VERSION" --notes-file notes.md --generate-notes)
+          [ "$PRERELEASE" = "true" ] && flags+=(--prerelease)
+          # workflow_dispatch: the tag does not exist yet, create it on the dispatched commit.
+          flags+=(--target "$GITHUB_SHA")
+
+          gh release create "$TAG" dist/* "${flags[@]}"
