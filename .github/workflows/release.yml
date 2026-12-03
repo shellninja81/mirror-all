@@ -2,7 +2,7 @@ name: Release
 
 # Push a tag like v1.0.0 (or v1.1.0-beta.1 for a pre-release) to test, package and publish a GitHub Release:
 #   git tag v1.0.0 && git push origin v1.0.0
-# The scripts update themselves from the latest release with: ./mirror-all update
+# Installed copies update themselves with: mirror-all update (or by running install.sh again)
 on:
   push:
     tags: ['v*.*.*']
@@ -57,7 +57,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: shellcheck mirror-all tests/run_tests.sh tests/stubs/gh tools/package.sh
+      - run: shellcheck mirror-all install.sh tests/run_tests.sh tests/stubs/gh tools/package.sh
       - run: tests/run_tests.sh
 
   release:
@@ -74,6 +74,7 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           tools/package.sh "$VERSION" dist
+          cp install.sh dist/
           cat dist/SHA256SUMS.txt
           tar -tzf "dist/mirror-all-$VERSION.tar.gz"
 
@@ -87,26 +88,21 @@ jobs:
           cat > notes.md <<NOTES
           ## mirror-all $VERSION
 
-          Mirror one-way (origin = SSOT) di un repository e di tutti i suoi sottomoduli verso un account GitHub secondario.
+          One-way mirror of a Git repository and all of its submodules from one GitHub account or organization to another, with a safe way to bring changes back.
 
-          | File | Contenuto |
+          | File | Contents |
           |---|---|
-          | \`mirror-all-$VERSION.tar.gz\` | \`mirror-all\` (comandi sync, mirror, all, report, compare, push, unmirror, update, exclude, repos, setuser, owner, remotes, fix-remotes), \`README.md\` |
-          | \`SHA256SUMS.txt\` | checksum SHA256 dell'archivio |
+          | \`install.sh\` | Installer: \`mirror-all\` and the \`mall\` alias into \`~/.local/bin\` |
+          | \`mirror-all-$VERSION.tar.gz\` | \`mirror-all\`, \`README.md\`, \`LICENSE\` |
+          | \`SHA256SUMS.txt\` | SHA256 checksum of the archive |
 
-          Aggiornare un'installazione esistente (serve \`gh\` con accesso a questo repository):
-
-          \`\`\`bash
-          ./mirror-all update             # ultima release
-          ./mirror-all update --tag $TAG  # questa release
-          \`\`\`
-
-          Prima installazione:
+          Install or update:
 
           \`\`\`bash
-          gh release download $TAG -R $GITHUB_REPOSITORY -p 'mirror-all-*.tar.gz' -p SHA256SUMS.txt
-          sha256sum -c SHA256SUMS.txt && tar -xzf mirror-all-$VERSION.tar.gz
+          curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/install.sh | bash -s -- --version $VERSION
           \`\`\`
+
+          Or, with gh: \`mall update --tag $TAG\`.
           NOTES
 
           flags=(--title "v$VERSION" --notes-file notes.md --generate-notes)

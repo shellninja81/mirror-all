@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 #
-# package.sh VERSION OUTDIR — crea il pacchetto di release:
+# package.sh VERSION OUTDIR: build the release package:
 #   OUTDIR/mirror-all-VERSION.tar.gz   mirror-all, README.md, LICENSE
-#                                      (con VERSION inserita nello script)
-#   OUTDIR/SHA256SUMS.txt              checksum dell'archivio
-# Usato dal workflow di release e dai test di `mirror-all update`.
+#                                      (with VERSION injected into the script)
+#   OUTDIR/SHA256SUMS.txt              checksum of the archive
+# Used by the release workflow and by the tests of `mirror-all update`.
 
 set -Eeuo pipefail
 
-version=${1:?Uso: package.sh VERSION OUTDIR}
-outdir=${2:?Uso: package.sh VERSION OUTDIR}
+version=${1:?Usage: package.sh VERSION OUTDIR}
+outdir=${2:?Usage: package.sh VERSION OUTDIR}
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] \
-    || { echo "Versione non valida: '$version' (atteso X.Y.Z o X.Y.Z-suffisso)" >&2; exit 1; }
+    || { echo "Invalid version: '$version' (expected X.Y.Z or X.Y.Z-suffix)" >&2; exit 1; }
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 name="mirror-all-$version"
@@ -23,7 +23,7 @@ trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/$name"
 script=mirror-all
 grep -q '^readonly VERSION="dev"' "$root/$script" \
-    || { echo "$script: riga 'readonly VERSION=\"dev\"' non trovata" >&2; exit 1; }
+    || { echo "$script: line 'readonly VERSION=\"dev\"' not found" >&2; exit 1; }
 sed "s/^readonly VERSION=\"dev\"/readonly VERSION=\"$version\"/" "$root/$script" > "$stage/$name/$script"
 chmod 755 "$stage/$name/$script"
 cp "$root/README.md" "$root/LICENSE" "$stage/$name/"

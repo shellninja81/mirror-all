@@ -1,28 +1,28 @@
 #!/usr/bin/env bash
 #
-# Stub di `gh` per i test: simula GitHub con repo bare locali.
-#   $GHSTUB/<owner>/<repo>.git   repository di destinazione
-#   $GHSTUB/calls.log            una riga per ogni invocazione
-# Variabili:
-#   STUB_SCOPES        scope stampati da `gh auth status` (vuoto = non stampati)
-#   STUB_ACTIONS_FAIL  se non vuota, la disattivazione di Actions fallisce
-#   STUB_USER          utente restituito da `gh api user` (default: me)
-#   STUB_ACCOUNTS      account loggati per `auth status`/`auth switch` (default: l'attivo)
+# `gh` stub for the tests: fakes GitHub with local bare repositories.
+#   $GHSTUB/<owner>/<repo>.git   target repositories
+#   $GHSTUB/calls.log            one line per invocation
+# Variables:
+#   STUB_SCOPES        scopes printed by `gh auth status` (empty = not printed)
+#   STUB_ACTIONS_FAIL  if not empty, disabling Actions fails
+#   STUB_USER          user returned by `gh api user` (default: me)
+#   STUB_ACCOUNTS      accounts logged in for `auth status`/`auth switch` (default: the active one)
 
 set -euo pipefail
-: "${GHSTUB:?GHSTUB non impostata}"
+: "${GHSTUB:?GHSTUB is not set}"
 printf 'gh %s\n' "$*" >> "$GHSTUB/calls.log"
 
 repo_dir() { printf '%s/%s.git\n' "$GHSTUB" "$1"; }
 
-# Account attivo: $GHSTUB/active (scritto da 'auth switch'), altrimenti STUB_USER
+# Active account: $GHSTUB/active (written by 'auth switch'), otherwise STUB_USER
 active_user() {
     if [[ -f $GHSTUB/active ]]; then cat "$GHSTUB/active"; else echo "${STUB_USER:-me}"; fi
 }
 
 case "${1:-} ${2:-}" in
     "auth status")
-        # STUB_ACCOUNTS: account loggati (default: l'utente attivo)
+        # STUB_ACCOUNTS: accounts logged in (default: the active user)
         for u in ${STUB_ACCOUNTS:-$(active_user)}; do
             echo "  ✓ Logged in to github.com account $u (keyring)"
         done
@@ -55,7 +55,7 @@ case "${1:-} ${2:-}" in
         d=$(repo_dir "$3")
         [[ -d $d ]] || { echo "GraphQL: Could not resolve to a Repository" >&2; exit 1; }
         if [[ "$*" == *defaultBranchRef* ]]; then
-            # Come GitHub: repo vuoto -> nessun default branch
+            # Like GitHub: empty repo -> no default branch
             head=$(git -C "$d" symbolic-ref --short HEAD)
             if git -C "$d" show-ref --verify -q "refs/heads/$head"; then
                 echo "$head"
@@ -68,7 +68,7 @@ case "${1:-} ${2:-}" in
         d=$(repo_dir "$3")
         mkdir -p "$(dirname "$d")"
         git init -q --bare "$d"
-        # Come GitHub: il default branch non può essere cancellato
+        # Like GitHub: the default branch cannot be deleted
         cat > "$d/hooks/pre-receive" <<'HOOK'
 #!/usr/bin/env bash
 head=$(git symbolic-ref HEAD)
@@ -86,12 +86,12 @@ HOOK
     "repo edit")
         # gh repo edit <slug> --default-branch <branch>
         d=$(repo_dir "$3")
-        git -C "$d" show-ref --verify -q "refs/heads/$5" || { echo "branch $5 inesistente" >&2; exit 1; }
+        git -C "$d" show-ref --verify -q "refs/heads/$5" || { echo "branch $5 does not exist" >&2; exit 1; }
         git -C "$d" symbolic-ref HEAD "refs/heads/$5"
         ;;
     "release download")
         # gh release download [TAG] -R <repo> -p <pattern>... -D <dir>
-        # Le release sono cartelle $GHSTUB/releases/<tag> ("latest" = l'ultima).
+        # Releases are folders $GHSTUB/releases/<tag> ("latest" = the newest).
         shift 2
         tag=latest
         if [[ ${1:-} != -* && -n ${1:-} ]]; then
@@ -110,11 +110,11 @@ HOOK
         cp "$src"/* "$dest"/
         ;;
     "repo delete")
-        [[ ${4:-} == --yes ]] || { echo "manca --yes" >&2; exit 1; }
+        [[ ${4:-} == --yes ]] || { echo "missing --yes" >&2; exit 1; }
         rm -rf "$(repo_dir "$3")"
         ;;
     *)
-        echo "stub gh: comando non gestito: $*" >&2
+        echo "gh stub: unhandled command: $*" >&2
         exit 1
         ;;
 esac

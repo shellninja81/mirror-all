@@ -21,12 +21,12 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Syntax
-        run: bash -n mirror-all tests/run_tests.sh tests/stubs/gh tools/package.sh
+        run: bash -n mirror-all install.sh tests/run_tests.sh tests/stubs/gh tools/package.sh
 
       - name: ShellCheck
         run: |
           shellcheck --version
-          shellcheck mirror-all tests/run_tests.sh tests/stubs/gh tools/package.sh
+          shellcheck mirror-all install.sh tests/run_tests.sh tests/stubs/gh tools/package.sh
 
   test:
     name: Test (${{ matrix.os }})
@@ -39,7 +39,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: End-to-end tests
-        # shell: bash esplicito = "bash -eo pipefail": un test fallito non viene nascosto da tee
+        # explicit shell: bash = "bash -eo pipefail": tee does not hide a failed test
         shell: bash
         run: tests/run_tests.sh 2>&1 | tee test-results.txt
 
