@@ -75,6 +75,34 @@ OK    tools-scripts  sync root OK · submodules 0: 0 OK, 0 FAIL, 0 SKIP
 2 repositories: 2 OK, 0 FAIL
 ```
 
+## Only some repositories
+
+```bash
+mall repos sync --only my-app                  # just one
+mall repos mirror --only 'lib-*' --only my-app # repeatable
+mall repos status --skip tools-scripts         # all but one
+```
+
+`--only` and `--skip` take a glob that matches the entry as listed or its
+folder name (`*` also crosses `/`). `--skip` wins over `--only`. A glob that
+matches nothing is reported, so a typo does not go unnoticed. They apply to
+`sync`, `mirror`, `all`, `status`, `compare`, `push` and `remotes`; the
+submodule option `--exclude` is a different thing.
+
+## Several lists (projects)
+
+```bash
+cd ~/work
+mall repos --list tools.repos add tools-scripts
+mall repos --list tools.repos config target acme-backup backup-user
+mall repos --list tools.repos sync
+mall repos sync --list ~/work/tools.repos      # from anywhere
+```
+
+`--list FILE` uses FILE instead of `.mirror-all-repos`, for every `repos`
+action. Entries are relative to the folder of FILE, and each list keeps its
+own owners and accounts.
+
 `unmirror` never runs on the list: run it inside each repository.
 
 Inside a repository, `sync`, `mirror`, ... work on that repository only,

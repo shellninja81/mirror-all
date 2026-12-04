@@ -19,7 +19,7 @@ shows the help of `config`, `exclude`, `remotes` and `repos`.
 | Option | Meaning |
 |---|---|
 | `-n`, `--dry-run` | Print the exact commands that change state, run only the read-only ones |
-| `-v`, `--verbose` | More detail: progress messages, full lists. `-vv`: also the commands run and the git output |
+| `-v`, `--verbose` | More detail: progress messages, full lists and the git output. `-vv`: also the commands run |
 | `-C`, `--repo DIR` | Repository root (default: current directory); with `repos`, the folder of the list |
 | `--origin-owner OWNER` | Owner of the origin repositories: the source is the remote that points to it |
 | `--origin NAME` | Source remote. Default: `origin`; if missing, the only remote other than the target one |
@@ -200,6 +200,12 @@ mall repos [list] | add DIR|PATTERN... | remove DIR... | clear
 mall repos config [SIDE OWNER [GH_USER] | SIDE --user GH_USER | SIDE --unset [owner|user]]
 mall repos sync|mirror|all|status|compare|push|remotes [options]
 ```
+
+| Option | Meaning |
+|---|---|
+| `--only GLOB` | Only the listed repositories that match GLOB (entry as listed, or folder name; repeatable) |
+| `--skip GLOB` | Skip the listed repositories that match GLOB (repeatable; wins over `--only`) |
+| `--list FILE` | Use FILE instead of `.mirror-all-repos` (entries relative to its folder) |
 
 See [MULTI-REPO.md](MULTI-REPO.md).
 

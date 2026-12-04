@@ -980,6 +980,51 @@ test_project_repos() {
     assert_rc 0 "$RC" "repos status with differences"
     assert_contains "$OUT" "3 repositories: 2 OK, 1 DIFF, 0 FAIL" "project summary with DIFF"
     assert_contains "$OUT" "status root DIFF · submodules" "note with the repository outcome"
+
+    # --only / --skip: a subset of the list (entry as listed or folder name)
+    pj repos status --only 'tools-*'
+    assert_rc 0 "$RC" "repos --only"
+    assert_contains "$OUT" "· 1 repositories" "--only: one repository"
+    assert_contains "$OUT" "Repository tools-work" "--only: the matching one"
+    assert_not_contains "$OUT" "Repository app-work" "--only: not the others"
+    pj repos status --skip app-work --skip 'outside-*'
+    assert_contains "$OUT" "· 1 repositories" "--skip twice, also on an absolute entry"
+    assert_contains "$OUT" "Repository tools-work" "--skip: what is left"
+    pj repos status --only 'app-*' --only 'tools-*' --skip tools-work
+    assert_contains "$OUT" "· 1 repositories" "--skip wins over --only"
+    assert_contains "$OUT" "Repository app-work" "--only twice minus --skip"
+    pj repos status --only nothing-like-this
+    assert_rc 1 "$RC" "--only that matches nothing"
+    assert_contains "$OUT" "No listed repository matches 'nothing-like-this'." "--only: typo reported"
+    assert_contains "$OUT" "No listed repository left after --only/--skip" "--only: nothing left"
+    pj repos status --only 'tools-*' --skip typo
+    assert_contains "$OUT" "No listed repository matches 'typo'." "--skip: typo reported"
+    PJ_BIN=nogh pj repos sync -n --only app-work
+    assert_rc 0 "$RC" "--only with sync"
+    assert_contains "$OUT" "1 repositories: 1 OK, 0 FAIL" "--only: summary of the subset"
+    pj repos add tools-work --only x
+    assert_rc 1 "$RC" "--only with a list action"
+    assert_contains "$OUT" "not to 'repos add'" "--only with a list action: message"
+    OUT=$(cd "$W" && PATH="$T/nogh:$PATH" "$MIRROR" sync -n --skip x 2>&1); RC=$?
+    assert_rc 1 "$RC" "--skip without repos"
+    assert_contains "$OUT" "for submodules use --exclude" "--skip without repos: message"
+
+    # --list FILE: a second list (project) next to the default one
+    pj repos --list second.repos add tools-work
+    assert_rc 0 "$RC" "repos --list add"
+    assert_eq "tools-work" "$(grep -v '^#' "$P/second.repos" | paste -sd'|' -)" "--list: second list saved"
+    assert_eq 3 "$(grep -vc '^#' "$P/.mirror-all-repos")" "--list: default list untouched"
+    pj repos --list second.repos config target acme-backup backup-user
+    assert_contains "$(cat "$P/second.repos")" "#@target acme-backup backup-user" "--list: config in the second list"
+    pj repos --list second.repos config target --unset
+    OUT=$(cd "$T" && PATH="$T/bin:$PATH" "$MIRROR" repos status --list "$P/second.repos" 2>&1); RC=$?
+    assert_rc 0 "$RC" "repos --list with an absolute path, from another folder"
+    assert_contains "$OUT" "▶ Project $P · status · 1 repositories" "--list: the second list runs"
+    pj repos --list missing/x.repos status
+    assert_rc 1 "$RC" "--list in a missing folder"
+    assert_contains "$OUT" "Folder not found: missing" "--list: missing folder message"
+    OUT=$(cd "$W" && PATH="$T/nogh:$PATH" "$MIRROR" sync -n --list x 2>&1); RC=$?
+    assert_rc 1 "$RC" "--list without repos"
     OUT=$(PATH="$T/nogh:$PATH" "$MIRROR" repos sync -C "$P" -n 2>&1); RC=$?
     assert_rc 0 "$RC" "repos sync -C"
     pj repos unmirror
@@ -1790,6 +1835,34 @@ test_concise_output() {
     q status
     assert_contains "$OUT" "▸ app (root)" "concise status: header of the repository that differs"
     assert_contains "$OUT" "↓ behind" "concise status: what differs"
+
+    # push: the raw git output (progress, "[new branch]", remote hints) only with -v
+    git -C "$W" checkout -q -b fix/quiet
+    git -C "$W" commit -q --allow-empty -m "fix on the target"
+    git -C "$W" push -q target fix/quiet
+    git -C "$W" checkout -q main
+    q push target origin fix/quiet
+    assert_rc 0 "$RC" "concise push"
+    assert_not_contains "$OUT" "[new branch]" "concise push: no raw git output"
+    assert_not_contains "$OUT" "To $S" "concise push: no git destination lines"
+    assert_contains "$OUT" "pushed 1" "concise push: outcome in the summary"
+    git -C "$W" checkout -q -b fix/loud
+    git -C "$W" commit -q --allow-empty -m "another fix on the target"
+    git -C "$W" push -q target fix/loud
+    git -C "$W" checkout -q main
+    OUT=$(MIRROR_ALL_VERBOSITY=0 PATH="$T/bin:$PATH" "$MIRROR" push target origin fix/loud -v -C "$W" 2>&1)
+    assert_contains "$OUT" "[new branch]" "-v push: raw git output"
+    # A failing command still shows its git output
+    printf '#!/bin/sh\necho "hook says no" >&2\nexit 1\n' > "$S/app.git/hooks/pre-receive"
+    chmod +x "$S/app.git/hooks/pre-receive"
+    git -C "$W" checkout -q -b fix/refused
+    git -C "$W" commit -q --allow-empty -m "refused fix"
+    git -C "$W" push -q target fix/refused
+    git -C "$W" checkout -q main
+    q push target origin fix/refused
+    assert_rc 1 "$RC" "concise push refused by origin"
+    assert_contains "$OUT" "hook says no" "concise push: git output shown on failure"
+    rm -f "$S/app.git/hooks/pre-receive"
     unset -f q
 }
 

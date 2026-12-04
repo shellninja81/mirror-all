@@ -3,7 +3,22 @@
 All notable changes are listed here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [1.0.0] - unreleased
+## [Unreleased]
+
+### Added
+
+- `repos --only GLOB` and `repos --skip GLOB` (repeatable): run a list command
+  on a subset of the listed repositories.
+- `repos --list FILE`: use another list file instead of `.mirror-all-repos`,
+  so one folder can hold several projects.
+
+### Changed
+
+- The default output no longer shows the raw output of `git push` (progress,
+  `[new branch]` lines, remote hints): it shows with `-v` and `-vv`, and
+  always when the command fails.
+
+## [1.0.0] - 2026-12-04
 
 First public release.
 
