@@ -82,8 +82,8 @@ remote that points to it, whatever its name.
 
 The default output is short: a header line, warnings and errors under the
 repository they belong to, and a summary with one line per repository.
-`-v` adds progress messages and full lists, `-vv` also the commands run and
-the git output. `MIRROR_ALL_VERBOSITY=1` makes `-v` the default.
+`-v` adds progress messages, full lists and the git output, `-vv` also the
+commands run. `MIRROR_ALL_VERBOSITY=1` makes `-v` the default.
 
 ```
 ▶ my-app · sync · mirror-all 1.0.0
@@ -127,6 +127,8 @@ mall repos config target acme-backup backup-user
 mall repos sync                        # every listed repository
 mall repos mirror --prune
 mall repos status
+mall repos sync --only 'lib-*'         # a subset (--only/--skip, repeatable)
+mall repos --list tools.repos sync     # another list in the same folder
 ```
 
 See [docs/MULTI-REPO.md](docs/MULTI-REPO.md).

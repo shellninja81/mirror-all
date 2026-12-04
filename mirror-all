@@ -101,6 +101,9 @@ readonly REPOS_FILE=".mirror-all-repos"   # repository list, in the folder above
 declare -a ORIG_ARGS=() # original arguments (to re-run the script on every repository)
 declare -A DIRTY_REPOS=()   # repositories (relative path) whose working tree must not be touched (--force)
 declare -a EXCLUDES=()   # path globs of submodules to skip (--exclude)
+declare -a ONLY_GLOBS=()   # repos: only the listed repositories that match (--only)
+declare -a SKIP_GLOBS=()   # repos: skip the listed repositories that match (--skip)
+LIST_FILE=""               # repos: list file other than $REPOS_FILE (--list)
 declare -a CONFIG_EXCLUDES=()   # the ones read from 'git config mirror-all.exclude'
 declare -a EXTERNALS=()  # paths of the external submodules (absolute URL) met so far
 declare -A NAME_MAP=()   # submodule path -> target repository name (--map)
@@ -235,6 +238,16 @@ run() {
         # Command output indented below the line describing it; with pipefail
         # the exit code is still the command's one.
         "$@" 2>&1 | sed "s/^/         ${C_DIM}│${C_NC} /"
+    elif $QUIET; then
+        # Concise output: the raw git output (progress, "remote: Create a pull
+        # request ...") is only shown when the command fails.
+        local out rc=0
+        out=$("$@" 2>&1) || rc=$?
+        if (( rc != 0 )) && [[ -n $out ]]; then
+            flush_repo
+            printf '%s\n' "$out" >&2
+        fi
+        return "$rc"
     else
         "$@"
     fi
@@ -338,8 +351,8 @@ ${C_CYAN}Commands:${C_NC}
 
 ${C_CYAN}Common options:${C_NC}
   -n, --dry-run             Print the exact commands without running them
-  -v, --verbose             More detail: progress, full lists (-vv also the
-                            commands run and the git output)
+  -v, --verbose             More detail: progress, full lists, git output
+                            (-vv also the commands run)
   -C, --repo DIR            Repository root (default: current directory); with
                             'repos', the folder that holds $REPOS_FILE
       --origin-owner OWNER  Owner of the origin repositories: the source is
@@ -467,6 +480,14 @@ ${C_CYAN}Actions:${C_NC}
 
 ${C_CYAN}Options:${C_NC}
   -C, --repo DIR            List folder (default: current directory)
+      --list FILE           Use FILE as the list instead of $REPOS_FILE
+                            (entries relative to the folder of FILE): one
+                            list per project
+      --only GLOB           Run only on the listed repositories that match
+                            GLOB (entry as listed, or its folder name;
+                            repeatable)
+      --skip GLOB           Skip the listed repositories that match GLOB
+                            (repeatable; wins over --only)
   -n, --dry-run             Show the changes without applying them
   -h, --help                Show this help
   The options of the command being run apply too.
@@ -486,6 +507,9 @@ ${C_CYAN}Examples:${C_NC}
   $SCRIPT_NAME repos sync                           # ORIGIN account
   $SCRIPT_NAME repos mirror                         # TARGET account
   $SCRIPT_NAME repos status
+  $SCRIPT_NAME repos sync --only 'lib-*' --skip lib-legacy
+  $SCRIPT_NAME repos --list ~/src/tools.repos add tools-scripts   # a second project
+  $SCRIPT_NAME repos --list ~/src/tools.repos sync
 EOF
 }
 
@@ -635,6 +659,9 @@ parse_args() {
                 shift ;;
             --exclude)         local pat=${2:?"$1 requires an argument"}; EXCLUDES+=("${pat%/}"); shift ;;
             --no-submodules)   WITH_SUBMODULES=false ;;
+            --only)            ONLY_GLOBS+=("${2:?"$1 requires an argument"}"); shift ;;
+            --skip)            SKIP_GLOBS+=("${2:?"$1 requires an argument"}"); shift ;;
+            --list)            LIST_FILE=${2:?"$1 requires an argument"}; shift ;;
             --prune)           PRUNE=true ;;
             --force)           FORCE=true ;;
             --prune-local)     PRUNE_LOCAL=true ;;
@@ -679,6 +706,13 @@ parse_args() {
     (( VERBOSITY < 2 )) || VERBOSE=true
     if (( VERBOSITY == 0 )) && [[ " sync mirror all push status compare remotes " == *" $COMMAND "* ]]; then
         QUIET=true
+    fi
+    if [[ $COMMAND != repos ]] && ! $ALL_REPOS; then
+        [[ -z $LIST_FILE ]] || die "--list only applies to 'repos'."
+        (( ${#ONLY_GLOBS[@]} + ${#SKIP_GLOBS[@]} == 0 )) \
+            || die "--only and --skip only apply to 'repos sync|mirror|all|status|compare|push|remotes' (for submodules use --exclude)."
+    elif ! $ALL_REPOS && (( ${#ONLY_GLOBS[@]} + ${#SKIP_GLOBS[@]} > 0 )); then
+        die "--only and --skip only apply to 'repos sync|mirror|all|status|compare|push|remotes', not to 'repos ${SUB_ARGS[0]:-list}'."
     fi
     case $VISIBILITY in
         private|internal|public) ;;
@@ -4035,9 +4069,53 @@ cmd_exclude() {
 # PROJECT MODE: several repositories from the folder that contains them
 # =============================================================================
 
-# project_dir: folder of the list (-C or current directory), absolute.
+# project_dir: folder of the list, absolute: the folder of --list FILE, else
+# -C or the current directory.
 project_dir() {
+    if [[ -n $LIST_FILE ]]; then
+        local dir=.
+        [[ $LIST_FILE == */* ]] && dir=${LIST_FILE%/*}
+        [[ -n $dir ]] || dir=/
+        (cd "$dir" 2>/dev/null && pwd -P) || die "Folder not found: $dir (--list $LIST_FILE)"
+        return 0
+    fi
     (cd "$REPO_DIR" 2>/dev/null && pwd -P) || die "Folder not found: $REPO_DIR"
+}
+# project_file BASE: path of the list file in BASE (--list FILE or $REPOS_FILE).
+project_file() {
+    if [[ -n $LIST_FILE ]]; then printf '%s/%s\n' "$1" "${LIST_FILE##*/}"; else printf '%s/%s\n' "$1" "$REPOS_FILE"; fi
+}
+
+# filter_repos: keep in REPOS_ABS/REPOS_LABEL the entries that match --only
+# (any of them, when given) and none of --skip. A glob matches the entry as
+# listed or its folder name; '*' also crosses '/'.
+filter_repos() {
+    (( ${#ONLY_GLOBS[@]} + ${#SKIP_GLOBS[@]} > 0 )) || return 0
+    local i g label leaf keep hit
+    local -a abs=() lab=()
+    declare -A used=()
+    for i in "${!REPOS_ABS[@]}"; do
+        label=${REPOS_LABEL[$i]%/} leaf=${REPOS_ABS[$i]##*/}
+        keep=true
+        if (( ${#ONLY_GLOBS[@]} > 0 )); then
+            keep=false
+            for g in "${ONLY_GLOBS[@]}"; do
+                # shellcheck disable=SC2053  # glob match on purpose
+                if [[ $label == ${g%/} || $leaf == ${g%/} ]]; then keep=true; used[$g]=1; fi
+            done
+        fi
+        for g in "${SKIP_GLOBS[@]}"; do
+            hit=false
+            # shellcheck disable=SC2053  # glob match on purpose
+            [[ $label == ${g%/} || $leaf == ${g%/} ]] && hit=true
+            if $hit; then keep=false; used[$g]=1; fi
+        done
+        if $keep; then abs+=("${REPOS_ABS[$i]}"); lab+=("${REPOS_LABEL[$i]}"); fi
+    done
+    for g in "${ONLY_GLOBS[@]}" "${SKIP_GLOBS[@]}"; do
+        [[ -n ${used[$g]:-} ]] || log_warn "No listed repository matches '$g'."
+    done
+    REPOS_ABS=("${abs[@]}") REPOS_LABEL=("${lab[@]}")
 }
 
 # project_mode: true only with 'repos sync|mirror|all|status|...'.
@@ -4153,7 +4231,7 @@ cmd_repos() {
     local action=${SUB_ARGS[0]:-list} base file e d entry found changed=false
     local -a args=("${SUB_ARGS[@]:1}") new=()
     base=$(project_dir)
-    file="$base/$REPOS_FILE"
+    file=$(project_file "$base")
     read_repos "$file"
     new=("${REPOS_LIST[@]}")
 
@@ -4304,12 +4382,14 @@ run_project() {
     local base file e d rc self i n_ok=0 n_fail=0 n_diff=0 result
     local -a args=() names=() status=() notes=()
     base=$(project_dir)
-    file="$base/$REPOS_FILE"
+    file=$(project_file "$base")
     require_not_repo "$base"
     read_repos "$file"
     expand_repos "$base"
     (( ${#REPOS_ABS[@]} > 0 )) \
         || die "No repositories in $file: add them with '$SCRIPT_NAME repos add DIR...' (see '$SCRIPT_NAME repos --help')."
+    filter_repos
+    (( ${#REPOS_ABS[@]} > 0 )) || die "No listed repository left after --only/--skip (see '$SCRIPT_NAME repos')."
     self=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/${BASH_SOURCE[0]##*/}
 
     # Same options, with the explicit command first and without -C/--repo and
@@ -4317,7 +4397,7 @@ run_project() {
     args=("$COMMAND")
     for (( i = 0; i < ${#ORIG_ARGS[@]}; i++ )); do
         case ${ORIG_ARGS[$i]} in
-            -C|--repo) i=$((i + 1)) ;;
+            -C|--repo|--only|--skip|--list) i=$((i + 1)) ;;
             repos|sync|mirror|all|status|compare|push|remotes) [[ $i -eq 0 || ${ORIG_ARGS[$((i - 1))]} == repos || ${ORIG_ARGS[$((i - 1))]} == -* ]] || args+=("${ORIG_ARGS[$i]}") ;;
             -o|--owner|-r|--remote|--origin|--origin-owner|--name|--visibility|--sub-prefix|--url-template|--map|--exclude|--tag)
                 args+=("${ORIG_ARGS[$i]}")
