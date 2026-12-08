@@ -21,7 +21,10 @@
 #
 # Both steps refuse to start when the root or a submodule has local changes:
 # modified/staged/untracked files, commits not on origin, git operations in
-# progress.
+# progress. With --prune --force they make an exact copy instead: sync saves
+# local work (stash for files, bundles in .git/mirror-all-backup/ for commits)
+# and aligns every branch tracking origin, deleting those gone from origin;
+# mirror runs anyway (it only pushes the origin refs, never local work).
 #
 # Mirror of each repository, in this order:
 #   1. push branches without prune  (create/update, including a new default)
@@ -88,6 +91,7 @@ DISABLE_ACTIONS=true     # default: Actions off on the target (--keep-actions to
 PRUNE=false             # --prune: delete on the target what no longer exists
 FORCE=false             # --force: local changes are warnings, not blockers
 PRUNE_LOCAL=false       # sync --prune-local: delete local branches whose upstream is gone
+EXACT=false             # --prune --force: sync and mirror make an exact copy of origin
 ASSUME_YES=false        # unmirror -y/--yes: no interactive confirmation
 LOCAL_ONLY=false        # unmirror --local-only: only remove the local remotes
 EXCL_GLOBAL=false       # exclude --global: global git config instead of the repository one
@@ -375,13 +379,21 @@ ${C_CYAN}Common options:${C_NC}
                             never moves branches with local-only commits and,
                             in dirty repositories, skips the pull of the
                             current branch and the submodule update
+      --prune --force       Exact copy of origin. sync: aborts git operations
+                            in progress, stashes modified and untracked files,
+                            saves local-only commits to bundles in
+                            .git/mirror-all-backup/, then aligns every branch
+                            tracking origin, deletes those gone from origin
+                            and updates every submodule. mirror: runs even
+                            with local changes and makes the target 1:1
       --version             Print the version
   -h, --help                Show this help
 
 ${C_CYAN}Mirror options:${C_NC}
       --prune               Exact 1:1 copy: delete branches and tags on the
                             target that no longer exist on origin (default:
-                            create and update only, never delete)
+                            create and update only, never delete). With sync:
+                            also --prune-local
       --name NAME           Target repository name for the root (default:
                             the origin repository name)
   -o, --owner OWNER         Target account or organization (default: config
@@ -412,6 +424,7 @@ ${C_CYAN}Examples:${C_NC}
   $SCRIPT_NAME sync --dry-run -v                    # preview
   $SCRIPT_NAME sync
   $SCRIPT_NAME sync --prune-local                   # + delete local branches gone from origin
+  $SCRIPT_NAME sync --prune --force                 # exact copy of origin, local work saved first
 
   # 2. Copy to the target (TARGET account)
   $SCRIPT_NAME mirror --prune --dry-run             # preview: what is created, updated, deleted
@@ -420,6 +433,7 @@ ${C_CYAN}Examples:${C_NC}
 
   # Both at once
   $SCRIPT_NAME all --prune
+  $SCRIPT_NAME all --prune --force                  # exact copy, local and target
 
   # Bring work done on the target back to origin
   $SCRIPT_NAME compare target origin                # what target has that origin lacks
@@ -731,6 +745,15 @@ parse_args() {
         fi
     elif $FORCE_ORIGIN; then
         die "--force-origin only applies to 'remotes fix'."
+    fi
+    # sync --prune: also delete local branches gone from origin (--prune-local).
+    # --prune --force: exact copy. sync saves local work (stash, bundles) and
+    # aligns everything to origin; mirror ignores local work, it never pushes it.
+    if [[ $COMMAND == sync || $COMMAND == all ]] && $PRUNE; then
+        PRUNE_LOCAL=true
+    fi
+    if $PRUNE && $FORCE; then
+        EXACT=true
     fi
     # unmirror: --force is a synonym of -y
     if [[ $COMMAND == unmirror ]] && $FORCE; then
@@ -1529,6 +1552,7 @@ exclude_own_script() {
 # change: it is the normal state after a pull of the root, and 'sync' fixes it.
 # With --force the problems become warnings: repositories with working tree
 # changes go to DIRTY_REPOS and sync leaves their current branch and checkout alone.
+# With --prune --force, sync first saves and clears that work (exact_cleanup).
 check_clean() {
     log_step "Local changes check"
 
@@ -1579,7 +1603,11 @@ check_clean() {
             (( n > 0 )) || continue
             local why="no upstream"
             [[ -n $up ]] && why="upstream ${up#refs/remotes/}"
-            log_warn "$where: branch '$b' has $n local-only commits ($why): sync leaves it alone."
+            if exact_sync && [[ $up == "refs/remotes/$src/"* ]]; then
+                log_warn "$where: branch '$b' has $n local-only commits ($why): saved to a bundle and aligned to $src (--prune --force)."
+            else
+                log_warn "$where: branch '$b' has $n local-only commits ($why): sync leaves it alone."
+            fi
         done < <(git -C "$abs" for-each-ref --format='%(refname:short)%09%(upstream)' refs/heads/)
 
         if ! git -C "$abs" symbolic-ref -q HEAD >/dev/null 2>&1; then
@@ -1597,7 +1625,13 @@ check_clean() {
             for issue in "${issues[@]}"; do
                 log_warn "$issue"
             done
-            log_warn "--force: going on. Branches with local-only commits are left alone; repositories with working tree changes get no pull of the current branch and no submodule update."
+            if exact_sync; then
+                log_warn "--prune --force: going on. Local work is saved (stash, bundles in .git/mirror-all-backup/), then everything is aligned to $ORIGIN_NAME."
+            elif $FORCE && [[ $COMMAND == mirror ]]; then
+                log_warn "--force: going on. mirror only pushes the $ORIGIN_NAME refs, local work is never pushed."
+            else
+                log_warn "--force: going on. Branches with local-only commits are left alone; repositories with working tree changes get no pull of the current branch and no submodule update."
+            fi
             return 0
         fi
         for issue in "${issues[@]}"; do
@@ -1608,9 +1642,102 @@ check_clean() {
         log_hint "  → commit and push to $ORIGIN_NAME, or clean up (stash, branch -D, ...), then run again"
         $VERBOSE || log_hint "  → -vv lists the modified files"
         log_hint "  → --force still fetches everything from $ORIGIN_NAME without touching local work"
+        log_hint "  → --prune --force makes an exact copy of $ORIGIN_NAME (local work saved to a stash and bundles)"
         exit 1
     fi
     log_ok "No local changes (${#repos[@]} repositories checked)."
+}
+
+# exact_sync — true for 'sync' / 'all' with --prune --force: local work is saved
+# and the local copy becomes an exact copy of origin.
+exact_sync() {
+    $EXACT && [[ $COMMAND == sync || $COMMAND == all ]]
+}
+
+# backup_ref PATH REF LABEL — save REF (a branch or HEAD) and its history to a
+# bundle in .git/mirror-all-backup/ of PATH. Restore with:
+#   git fetch <bundle> <ref>:refs/heads/<name>
+backup_ref() {
+    local path=$1 ref=$2 label=$3 dir file
+    dir=$(git_path_abs "$path" mirror-all-backup) || return 1
+    file="$dir/${label//\//_}-$(date +%Y%m%d-%H%M%S).bundle"
+    log_action "Backup of $label in $file"
+    run mkdir -p "$dir" || return 1
+    run_quiet git -C "$path" bundle create "$file" "$ref" 2>/dev/null
+}
+
+# exact_cleanup — sync --prune --force: before the sync, the local work found
+# by check_clean is saved and cleared, so every repository can be aligned:
+#   - git operations in progress (merge, rebase, am, cherry-pick, revert) are
+#     aborted;
+#   - modified, staged and untracked files go to a stash ('git stash list';
+#     ignored files are never touched);
+#   - a detached HEAD with commits not on origin is saved to a bundle
+#     (the submodule update moves it afterwards).
+# Branches with local-only commits are saved later, by sync_repo, right
+# before they are realigned. Cleaned repositories leave DIRTY_REPOS.
+exact_cleanup() {
+    (( ${#DIRTY_REPOS[@]} > 0 )) || return 0
+    log_step "Exact copy: saving local work"
+    local rel abs where src out n ok stamp
+    local -a pathspec
+    stamp=$(date '+%Y-%m-%d %H:%M:%S')
+    for rel in "${!DIRTY_REPOS[@]}"; do
+        abs=$(abs_path "$rel")
+        where=$rel
+        [[ $where == "." ]] && where="root"
+        src=$(source_remote "$abs") || src=origin
+        ok=true
+
+        if [[ -e $(git_path_abs "$abs" MERGE_HEAD) ]]; then
+            log_action "$where: abort the merge in progress"
+            run git -C "$abs" merge --abort || ok=false
+        fi
+        if [[ -e $(git_path_abs "$abs" rebase-merge) ]]; then
+            log_action "$where: abort the rebase in progress"
+            run git -C "$abs" rebase --abort || ok=false
+        elif [[ -e $(git_path_abs "$abs" rebase-apply/applying) ]]; then
+            log_action "$where: abort the am in progress"
+            run git -C "$abs" am --abort || ok=false
+        elif [[ -e $(git_path_abs "$abs" rebase-apply) ]]; then
+            log_action "$where: abort the rebase in progress"
+            run git -C "$abs" rebase --abort || ok=false
+        fi
+        if [[ -e $(git_path_abs "$abs" CHERRY_PICK_HEAD) ]]; then
+            log_action "$where: abort the cherry-pick in progress"
+            run git -C "$abs" cherry-pick --abort || ok=false
+        fi
+        if [[ -e $(git_path_abs "$abs" REVERT_HEAD) ]]; then
+            log_action "$where: abort the revert in progress"
+            run git -C "$abs" revert --abort || ok=false
+        fi
+
+        out=$(git -C "$abs" status --porcelain --untracked-files=normal --ignore-submodules=all 2>/dev/null || true)
+        pathspec=()
+        if [[ -n $SELF_REL && $(cd "$abs" && pwd -P) == "$SELF_TOP" ]]; then
+            out=$(grep -vxF -e "?? $SELF_REL" <<<"$out" || true)
+            pathspec=(-- . ":(exclude)$SELF_REL")
+        fi
+        if [[ -n $out ]]; then
+            n=$(grep -c '' <<<"$out")
+            log_warn "$where: $n modified, staged or untracked files saved to a stash (git stash list)."
+            run_quiet git -C "$abs" stash push --include-untracked \
+                -m "$SCRIPT_NAME sync --prune --force, $stamp" "${pathspec[@]}" || ok=false
+        fi
+
+        if ! git -C "$abs" symbolic-ref -q HEAD >/dev/null 2>&1; then
+            n=$(git -C "$abs" rev-list --count HEAD --not --remotes="$src" 2>/dev/null || echo 0)
+            if (( n > 0 )); then
+                backup_ref "$abs" HEAD "detached-HEAD" || ok=false
+            fi
+        fi
+
+        if $ok; then
+            unset 'DIRTY_REPOS[$rel]'
+        else
+            log_warn "$where: local work not fully saved: this repository is left as it is (as with --force)."
+        fi
+    done
 }
 
 # =============================================================================
@@ -1754,7 +1881,9 @@ sync_repo() {
     #    - others: update-ref (no checkout).
     #    If origin rewrote history (force push) the branch is realigned anyway:
     #    check_clean guarantees it holds no local-only commits.
-    local cur b up b_sha up_sha updated=0 forced=0 pruned=0 cur_state=""
+    #    --prune --force: branches with local-only commits are saved to a
+    #    bundle and realigned too; branches gone from origin are deleted.
+    local cur b up b_sha up_sha updated=0 forced=0 pruned=0 saved=0 cur_state=""
     cur=$(git -C "$path" symbolic-ref -q --short HEAD 2>/dev/null || true)
     if $bare; then
         # Local copy of a submodule from other branches: refs only, no checkout
@@ -1762,6 +1891,21 @@ sync_repo() {
     elif [[ -z $cur ]]; then
         cur_state="detached HEAD"
         log_debug "Detached HEAD at $(git -C "$path" rev-parse --short HEAD 2>/dev/null || echo '?'): no pull."
+    fi
+
+    # 4a. --prune --force: a current branch gone from origin cannot be deleted
+    #     while checked out, so the origin default branch is checked out first.
+    if exact_sync && [[ -n $cur && -n $origin_head && $cur != "$origin_head" && -z ${DIRTY_REPOS[$rel]:-} ]]; then
+        up=$(git -C "$path" for-each-ref --format='%(upstream)' "refs/heads/$cur")
+        if [[ $up == "refs/remotes/$ORIGIN_NAME/"* ]] && ! origin_has_branch "$path" "${up#refs/remotes/"$ORIGIN_NAME"/}"; then
+            log_warn "Current branch '$cur': ${up#refs/remotes/} no longer exists on $ORIGIN_NAME, switching to '$origin_head'."
+            if git -C "$path" show-ref -q --verify "refs/heads/$origin_head"; then
+                run git -C "$path" checkout -q "$origin_head"
+            else
+                run git -C "$path" checkout -q -b "$origin_head" --track "$ORIGIN_NAME/$origin_head"
+            fi || { LAST_MSG="cannot switch from '$cur' to '$origin_head'"; return 1; }
+            cur=$origin_head
+        fi
     fi
     while IFS=$'\t' read -r b up; do
         [[ $up == "refs/remotes/$ORIGIN_NAME/"* ]] || continue
@@ -1784,12 +1928,20 @@ sync_repo() {
             fi
             continue
         fi
+        local exact_realign=false
         if [[ -n ${local_only[$b]:-} ]]; then
-            log_warn "Local branch '$b': ${local_only[$b]} local-only commits, left unchanged."
-            if [[ $b == "$cur" ]]; then
-                cur_state="$b, local-only commits: no pull"
+            if exact_sync && ! [[ $b == "$cur" && -n ${DIRTY_REPOS[$rel]:-} ]]; then
+                log_warn "Local branch '$b': ${local_only[$b]} local-only commits, saved to a bundle and aligned to ${up#refs/remotes/} (--prune --force)."
+                backup_ref "$path" "refs/heads/$b" "$b" || { LAST_MSG="backup of the local branch '$b' failed"; return 1; }
+                saved=$((saved + 1))
+                exact_realign=true
+            else
+                log_warn "Local branch '$b': ${local_only[$b]} local-only commits, left unchanged."
+                if [[ $b == "$cur" ]]; then
+                    cur_state="$b, local-only commits: no pull"
+                fi
+                continue
             fi
-            continue
         fi
         b_sha=$(git -C "$path" rev-parse "refs/heads/$b")
         if [[ $b_sha == "$up_sha" ]]; then
@@ -1807,7 +1959,7 @@ sync_repo() {
         elif ! git -C "$path" merge-base --is-ancestor "$b_sha" "$up_sha"; then
             ff=false
             forced=$((forced + 1))
-            log_warn "Local branch '$b': history rewritten on $ORIGIN_NAME, realigning to ${up#refs/remotes/}."
+            $exact_realign || log_warn "Local branch '$b': history rewritten on $ORIGIN_NAME, realigning to ${up#refs/remotes/}."
         fi
         if [[ $b == "$cur" && -n ${DIRTY_REPOS[$rel]:-} ]]; then
             # --force with working tree changes: the current branch stays as it is
@@ -1842,26 +1994,35 @@ sync_repo() {
         LAST_MSG="would sync · $ORIGIN_REFS_INFO · default ${origin_head:-?} · current: $cur_state · branches to update: $updated"
         (( forced == 0 )) || LAST_MSG+=" (to realign: $forced)"
         (( pruned == 0 )) || LAST_MSG+=" · to delete: $pruned"
+        (( saved == 0 )) || LAST_MSG+=" · local work to save: $saved"
     else
         LAST_MSG="synced · $ORIGIN_REFS_INFO · default ${origin_head:-?} · current: $cur_state · branches updated: $updated"
         (( forced == 0 )) || LAST_MSG+=" (realigned: $forced)"
         (( pruned == 0 )) || LAST_MSG+=" · deleted: $pruned"
+        (( saved == 0 )) || LAST_MSG+=" · local work saved: $saved"
     fi
     return 0
+}
+
+# origin_has_branch PATH BRANCH — true when BRANCH exists on origin: in
+# dry-run from the list read with ls-remote, otherwise from the fetched refs.
+origin_has_branch() {
+    if $DRY_RUN; then
+        [[ -n ${ORIGIN_REMOTE_SHA[refs/heads/$2]:-} ]]
+    else
+        git -C "$1" show-ref -q --verify "refs/remotes/$ORIGIN_NAME/$2"
+    fi
 }
 
 # prune_local_branch PATH BRANCH: delete a local branch whose upstream no
 # longer exists on origin. If it holds local-only commits, first save a bundle
 # in .git/mirror-all-backup/ (restore with: git fetch <bundle> <branch>:<branch>).
 prune_local_branch() {
-    local path=$1 b=$2 n dir file
+    local path=$1 b=$2 n
     n=$(git -C "$path" rev-list --count "refs/heads/$b" --not --remotes="$ORIGIN_NAME" 2>/dev/null || echo 0)
     if (( n > 0 )); then
-        dir=$(git_path_abs "$path" mirror-all-backup)
-        file="$dir/${b//\//_}-$(date +%Y%m%d-%H%M%S).bundle"
-        log_action "Branch '$b': $n local-only commits, backup in $file"
-        run mkdir -p "$dir" || return 1
-        run_quiet git -C "$path" bundle create "$file" "refs/heads/$b" 2>/dev/null || return 1
+        log_info "Branch '$b': $n local-only commits."
+        backup_ref "$path" "refs/heads/$b" "$b" || return 1
     fi
     log_action "Delete local branch '$b' (upstream removed on $ORIGIN_NAME)"
     run_quiet git -C "$path" branch -D "$b"
@@ -4606,6 +4767,9 @@ main() {
             preflight
             exclude_own_script
             check_clean
+            if exact_sync; then
+                exact_cleanup
+            fi
             if [[ $COMMAND == sync || $COMMAND == all ]]; then
                 cmd_sync
             fi

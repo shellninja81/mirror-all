@@ -413,6 +413,86 @@ test_sync_force() {
     assert_rc 0 "$RC" "mirror --force with local changes"
 }
 
+test_exact_sync_and_mirror() {
+    setup_fixture exact
+    run_sync >/dev/null
+    run_mirror --prune >/dev/null
+    change_origin
+    local pb="$W/corelib/third_party/protobuf"
+    # Local work of every kind:
+    #   root: untracked file, local-only commit on 'feature', current branch
+    #         'old' (deleted on origin) with a local-only commit and a merge
+    #         in progress, branch 'mine' without upstream;
+    #   corelib: detached HEAD with a commit not on origin;
+    #   protobuf: modified tracked file.
+    touch "$W/untracked.txt"
+    git -C "$W" checkout -q feature
+    git -C "$W" commit -q --allow-empty -m "local only on feature"
+    git -C "$W" branch -q mine
+    git -C "$W" checkout -q -b old --track origin/old
+    git -C "$W" commit -q --allow-empty -m "local only on old"
+    git -C "$W" merge -q --no-ff --no-commit feature >/dev/null 2>&1
+    git -C "$W/corelib" commit -q --allow-empty -m "local only, detached"
+    echo local >> "$pb/.gitmodules"
+    assert_true "merge in progress" test -f "$W/.git/MERGE_HEAD"
+    local feature_sha old_sha corelib_sha before
+    feature_sha=$(git -C "$W" rev-parse feature)
+    old_sha=$(git -C "$W" rev-parse old)
+    corelib_sha=$(git -C "$W/corelib" rev-parse HEAD)
+
+    run_sync --prune
+    assert_rc 1 "$RC" "sync --prune without --force stops on local changes"
+    assert_contains "$OUT" "--prune --force makes an exact copy" "suggests --prune --force"
+
+    before=$(snapshot)
+    run_sync --prune --force -n
+    assert_rc 0 "$RC" "sync --prune --force dry-run"
+    assert_eq "$before" "$(snapshot)" "dry-run changes nothing"
+    assert_true "dry-run keeps the untracked file" test -f "$W/untracked.txt"
+
+    run_sync --prune --force
+    assert_rc 0 "$RC" "sync --prune --force"
+    assert_contains "$OUT" "--prune --force: going on" "exact copy warning"
+    assert_contains "$OUT" "saved to a stash" "stash announced"
+    assert_contains "$OUT" "root: abort the merge in progress" "merge aborted"
+    assert_true "no merge in progress" test ! -e "$W/.git/MERGE_HEAD"
+    assert_contains "$OUT" "switching to 'main'" "leaves the branch gone from origin"
+    assert_eq "main" "$(git -C "$W" symbolic-ref --short HEAD)" "current branch is the origin default"
+    assert_eq "$(git -C "$S/app.git" rev-parse main)" "$(git -C "$W" rev-parse main)" "main aligned"
+    assert_eq "$(git -C "$S/app.git" rev-parse feature)" "$(git -C "$W" rev-parse feature)" "feature with local-only commits realigned"
+    assert_true "branch gone from origin deleted" bash -c "! git -C '$W' show-ref -q --verify refs/heads/old"
+    assert_true "branch without upstream kept" git -C "$W" show-ref -q --verify refs/heads/mine
+    assert_eq "$(git -C "$S/app.git" tag | sort)" "$(git -C "$W" tag | sort)" "tags aligned"
+    assert_eq "" "$(git -C "$W" status --porcelain --ignore-submodules=none)" "root clean, submodules on the recorded commits"
+    assert_eq "" "$(git -C "$pb" status --porcelain)" "protobuf clean"
+    assert_contains "$(git -C "$W" stash show --include-untracked --name-only 2>/dev/null)" "untracked.txt" "untracked file in the root stash"
+    assert_contains "$(git -C "$pb" stash show --name-only 2>/dev/null)" ".gitmodules" "modified file in the protobuf stash"
+    local b
+    b=$(find "$W/.git/mirror-all-backup" -name 'feature-*.bundle' | head -n1)
+    assert_contains "$(git -C "$W" bundle list-heads "$b" 2>/dev/null)" "$feature_sha refs/heads/feature" "feature saved to a bundle"
+    b=$(find "$W/.git/mirror-all-backup" -name 'old-*.bundle' | head -n1)
+    assert_contains "$(git -C "$W" bundle list-heads "$b" 2>/dev/null)" "$old_sha refs/heads/old" "old saved to a bundle"
+    b=$(find "$W/.git/modules/corelib/mirror-all-backup" -name 'detached-HEAD-*.bundle' | head -n1)
+    assert_contains "$(git -C "$W" bundle list-heads "$b" 2>/dev/null)" "$corelib_sha HEAD" "detached corelib commit saved to a bundle"
+
+    # The local copy is now clean: a plain sync has nothing to object to.
+    run_sync
+    assert_rc 0 "$RC" "plain sync after the exact copy"
+
+    # mirror --prune --force: runs with local changes, target == origin 1:1
+    touch "$W/untracked.txt"
+    git -C "$W/corelib" commit -q --allow-empty -m "local again"
+    run_mirror --prune
+    assert_rc 1 "$RC" "mirror --prune stops on local changes"
+    run_mirror --prune --force
+    assert_rc 0 "$RC" "mirror --prune --force"
+    assert_contains "$OUT" "local work is never pushed" "mirror --force message"
+    assert_true "app: target == origin" same_refs "$S/app.git" "$(dest app)"
+    assert_true "lib-core: target == origin" same_refs "$S/lib-core.git" "$(dest lib-core)"
+    assert_true "protobuf: target == origin" same_refs "$S/protobuf.git" "$(dest protobuf)"
+    assert_true "mirror leaves local work alone" test -f "$W/untracked.txt"
+}
+
 test_sync_detects_incomplete_fetch() {
     setup_fixture fakefetch
     # fake git that downloads nothing: the check must notice
@@ -1918,6 +1998,7 @@ TESTS=(
     test_external_and_exclude_options
     test_all_in_one
     test_prune_local_and_report
+    test_exact_sync_and_mirror
     test_narrow_terminal
     test_branch_only_submodules
     test_source_remote

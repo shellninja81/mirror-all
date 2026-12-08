@@ -26,11 +26,13 @@ disabled before the first push.
 mall sync                    # origin → local clone
 mall mirror                  # local clone → target (create and update only)
 mall mirror --prune          # also delete on the target what origin deleted
+mall all --prune --force     # exact copy everywhere, local work saved first
 mall status                  # what differs, read-only
 ```
 
 `sync` never touches branches with local-only commits and refuses to start
-with local changes (`--force` turns them into warnings). `mirror` never
+with local changes (`--force` turns them into warnings; `--prune --force`
+saves them to a stash and bundles and makes an exact copy). `mirror` never
 contacts origin: it copies the refs fetched by the last `sync`.
 
 ## 3. Bringing changes back from the target

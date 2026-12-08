@@ -26,6 +26,7 @@ shows the help of `config`, `exclude`, `remotes` and `repos`.
 | `--exclude GLOB` | Skip submodules whose path matches GLOB, and their submodules (repeatable; `*` also crosses `/`) |
 | `--no-submodules` | Root repository only |
 | `--force` | Start even with local changes (they become warnings) |
+| `--prune --force` | Exact copy of origin, even with local changes: see [Exact copy](#exact-copy---prune---force) |
 | `--version` | Print the version |
 | `-h`, `--help` | Show the help |
 
@@ -39,7 +40,7 @@ owner is never used as the source.
 Step 1, origin credentials: align the local clone with origin.
 
 ```bash
-mall sync [--prune-local] [--force] [--dry-run]
+mall sync [--prune-local | --prune] [--force] [--dry-run]
 ```
 
 For the root and every submodule (recursively, parent before children):
@@ -61,6 +62,8 @@ on other branches are fetched into bare local copies in
 | Option | Meaning |
 |---|---|
 | `--prune-local` | Delete local branches whose origin branch is gone (except the current one); branches with local-only commits are first saved to a bundle in `.git/mirror-all-backup/` |
+| `--prune` | Same as `--prune-local` |
+| `--prune --force` | Exact copy of origin: see [Exact copy](#exact-copy---prune---force) |
 | `--include-external` | Also sync submodules with an absolute URL |
 
 `sync` does not use `gh`.
@@ -92,6 +95,44 @@ target against the local refs with `git ls-remote`.
 | `--map PATH=NAME` | Explicit name for the submodule at PATH (repeatable) |
 | `--url-template TPL` | Target URL with `{owner}` and `{name}` (default: from `gh config get git_protocol`) |
 | `--include-external` | Also mirror submodules with an absolute URL (they keep pointing to their original URL) |
+| `--force` | Start even with local changes: `mirror` only pushes the origin refs, so local work is never pushed |
+
+### Exact copy (`--prune --force`)
+
+```bash
+mall sync --prune --force      # local clone == origin
+mall mirror --prune --force    # target == origin
+mall all --prune --force       # both
+```
+
+`sync --prune --force` makes the local clone an exact copy of origin, without
+losing local work. Before the sync, in the root and in every submodule:
+
+- git operations in progress (merge, rebase, am, cherry-pick, revert) are
+  aborted;
+- modified, staged and untracked files go to a stash (`git stash list`, then
+  `git stash pop` to get them back); ignored files are never touched;
+- a detached HEAD with commits not on origin is saved to a bundle.
+
+Then every local branch that tracks origin is aligned to it, local-only
+commits included (each branch is first saved to a bundle), every branch gone
+from origin is deleted (saved to a bundle when it holds local-only commits),
+a current branch gone from origin is replaced by the origin default branch,
+and every submodule is checked out at the commit recorded in its parent.
+Local branches without an origin upstream are left alone.
+
+Bundles are in `.git/mirror-all-backup/` of each repository (for a submodule,
+in its own git directory, e.g. `.git/modules/<path>/mirror-all-backup/`).
+Restore one with:
+
+```bash
+git fetch <file.bundle> refs/heads/<branch>:refs/heads/<branch>   # a branch
+git fetch <file.bundle> HEAD:refs/heads/rescue                    # a detached HEAD
+```
+
+`mirror --prune --force` runs even with local changes and leaves them alone:
+it pushes only the local origin refs, so the target becomes a 1:1 copy of
+origin as of the last `sync`. Use `--dry-run` first to see what would change.
 
 In dry-run, `mirror` lists what would be created, updated, rewritten and
 deleted on each target repository.

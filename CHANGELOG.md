@@ -5,6 +5,25 @@ All notable changes are listed here. Versions follow
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-08
+
+### Added
+
+- `--prune --force` makes an exact copy of origin. `sync` aborts git
+  operations in progress, stashes modified and untracked files, saves
+  local-only commits (branches and detached HEADs) to bundles in
+  `.git/mirror-all-backup/`, then aligns every branch tracking origin,
+  deletes those gone from origin (switching away from a current branch gone
+  from origin) and updates every submodule. `mirror` runs even with local
+  changes and leaves them alone. Works with `all` and `repos` too.
+
+### Changed
+
+- `sync --prune` deletes local branches gone from origin, like
+  `--prune-local`.
+
+## [1.1.0] - 2026-12-04
+
 ### Added
 
 - `repos --only GLOB` and `repos --skip GLOB` (repeatable): run a list command

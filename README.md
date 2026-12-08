@@ -15,6 +15,8 @@ origin (acme-org)  ──sync──▶  local clone  ──mirror──▶  targ
 - **Safe by default**: refuses to start with local changes, never deletes on
   the target without `--prune`, never force-pushes back to origin, checks
   every mirror with `git ls-remote` (branches and tags 1:1).
+- **Exact copy on demand**: `--prune --force` aligns the local clone and the
+  target 1:1 with origin, after saving local work to a stash and bundles.
 - **Two accounts, no juggling**: `sync` uses the origin credentials, `mirror`
   the target ones; with `config` the right `gh` account is switched in for
   each step and restored at the end.

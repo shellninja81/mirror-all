@@ -16,6 +16,11 @@ in the dirty repositories.
 Unpushed commits on a branch are not a problem: `sync` never moves such a
 branch and only warns.
 
+To throw the local state away and get an exact copy of origin, use
+`--prune --force`: local work is saved first (stash for files, bundles in
+`.git/mirror-all-backup/` for commits), see
+[Exact copy](COMMANDS.md#exact-copy---prune---force).
+
 ## "ambiguous source remote"
 
 The repository has no `origin` remote and several others. Pick the source with
